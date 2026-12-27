@@ -4,16 +4,37 @@ Shared rules, deadlines and quality gates: [TESTING.md](https://github.com/Slopi
 STATUS.md for a result from before 2026-12-22 mean [STATUS-ARCHIVE.md](https://github.com/Slopinux/slopinux/blob/main/docs/STATUS-ARCHIVE.md).
 
 `slopinit-test-run`, `logfwd-test-run` and `slopinit-control-test` test only the sources in `slopinit/`.
-None of them runs `slopinit` itself, which is PID 1. So the program that the recipe builds is only
-built by the tests of the repository, not run (D-274).
+None of them runs `slopinit` itself, which is PID 1; `make run-tests` does. No suite here builds the program
+of the recipe: `make release` packages GCC's program and only fetches the recipe (D-274). **So before a
+release, build the recipe with the `slopcc` that it asks for and boot the result as PID 1**, with
+`SLOPCC` as the `payload` of that package:
+
+```sh
+make release
+work=$PWD/build/recipe-boot
+mkdir -p "$work/deps" "$work/build/src/slopinit-0.1.1"
+ln -s "$SLOPCC" "$work/deps/slopcc"
+cp --parents LICENSE slopinit/*.[ch] slopinit/include/slopinit.h sloplogd/include/sloplogd.h \
+    "$work/build/src/slopinit-0.1.1"
+sed "s,/deps/,$work/deps/,g; s,/build/src/,$work/build/src/," build/release/recipe/build.sh |
+    DESTDIR=$work sh
+cp "$work/bin/slopinit" build/bin/slopinit
+make --old-file="$PWD/build/.audit-slopinit" run-tests
+make clean
+```
+
+`--old-file` makes `make` take that program as it is. Without the `make clean` at the end the next release
+would contain it.
+
 The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs slopinit with `slopctl`,
 `sloplogd`, `sloplog` and others. They stay in `Slopinux/slopinux` (see the end).
 
-- `make run-tests` boots Slopinux in QEMU with this build as PID 1, twice; in Slopinux/slopinux
-  `make run-test-sdk` runs it. `tests/slopinit/boot.sl` checks the mounts, `slopinit-control-test` (the next
+- `make run-tests` boots Slopinux in QEMU with this build as PID 1, three times; in Slopinux/slopinux
+  `make run-test-sdk` runs the first of them. `tests/slopinit/boot.sl` checks the mounts, `slopinit-control-test` (the next
   item), a `notify` unit that says it is ready and one that does not, the restart after a failure,
   `requires` and `after`, and that a stopped service has no process. `tests/slopinit/reboot.sl` sends the
-  kept `REBOOT`, and the machine must restart.
+  kept `REBOOT`, and the machine must restart. `run-test-ubsan` is `boot.sl` again with `slopinit-ubsan` as
+  PID 1, where undefined behaviour ends in a kernel panic.
 - `slopinit-control-test` runs as root in a booted Slopinux and sends PID 1 the requests of
   `tests/slopinit/control-messages.c` without `slopctl`. It checks the answer and the effect on a unit. As a
   `notify` unit it sends the kept `READY=1`. The list is only ever added to: every later version must
@@ -84,7 +105,7 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   unmount failure fails the suite (#161; D-172).
 - `make run-test-slopinit-nolog` — the slopinit boot without the `sloplogd` binary
   (see above).
-- `make run-test-slopinit-ubsan` (part of `run-tests`) — the slopinit self-test image
+- `make run-test-slopinit-ubsan` (in Slopinux/slopinux, part of `run-tests` there) — the slopinit self-test image
   rebuilt with `slopinit-ubsan`, `slopctl-ubsan`, `sloplogd-ubsan`, `slopbox-ubsan` and
   `slopsh-ubsan`; it must print the normal `slopinit-selftest: PASS` banner,
   power off and show no kernel panic or UBSan trap (D-056).
@@ -92,8 +113,12 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
 ## Suites that stay in Slopinux/slopinux
 
 They run it with programs of other components, from `slopinit-selftest/` and `tests/slopinit-selftest/`
-(D-274). They take the copy of the files there until it is removed, and then the pinned package,
-which has no UBSan build (D-249).
+(D-274). Until the images there take the published `slopinit` package, they build the copy of these files in
+that repository, which nobody edits any more. **So no test there sees a change that is made here**, and the
+boots here have no service accounts, terminals, journal or rescue shell. Before the release of a changed
+program, run `run-test-slopinit` with its variants and `journal-chain-test` in a checkout of
+Slopinux/slopinux with `slopinit/` and `tests/slopinit/` from here copied over its own. The package has no
+UBSan build (D-249).
 
 | Suite | Needs |
 |---|---|

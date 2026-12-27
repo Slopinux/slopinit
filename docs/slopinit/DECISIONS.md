@@ -1,7 +1,8 @@
 # slopinit decisions
 
-Decisions that apply only to slopinit and its client slopctl. Numbers are shared with every other
-decision file; the rules and the index of all decisions are in
+Decisions that apply only to slopinit and its client slopctl. A new one takes the next number
+`slopinit-NNN`, beginning with 001. Those with a number `D-NNN` were made in Slopinux/slopinux; the rules and
+the index of these are in
 [docs/DECISIONS.md](https://github.com/Slopinux/slopinux/blob/main/docs/DECISIONS.md).
 
 ---

@@ -9,7 +9,7 @@ built by the tests of the repository, not run (D-274).
 The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs slopinit with `slopctl`,
 `sloplogd`, `sloplog` and others. They stay in `Slopinux/slopinux` (see the end).
 
-- In its own repository `make run-tests` boots Slopinux in QEMU with this build as PID 1, twice; here
+- `make run-tests` boots Slopinux in QEMU with this build as PID 1, twice; in Slopinux/slopinux
   `make run-test-sdk` runs it. `tests/slopinit/boot.sl` checks the mounts, `slopinit-control-test` (the next
   item), a `notify` unit that says it is ready and one that does not, the restart after a failure,
   `requires` and `after`, and that a stopped service has no process. `tests/slopinit/reboot.sl` sends the
@@ -92,7 +92,8 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
 ## Suites that stay in Slopinux/slopinux
 
 They run it with programs of other components, from `slopinit-selftest/` and `tests/slopinit-selftest/`
-(D-274). After the move they take the pinned package, which has no UBSan build (D-249).
+(D-274). They take the copy of the files there until it is removed, and then the pinned package,
+which has no UBSan build (D-249).
 
 | Suite | Needs |
 |---|---|

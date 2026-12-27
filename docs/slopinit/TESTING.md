@@ -1,7 +1,7 @@
 # slopinit tests
 
-Shared rules, deadlines and quality gates: [TESTING.md](../TESTING.md). Statements that cite
-STATUS.md for a result from before 2026-12-22 mean [STATUS-ARCHIVE.md](../STATUS-ARCHIVE.md).
+Shared rules, deadlines and quality gates: [TESTING.md](https://github.com/Slopinux/slopinux/blob/main/docs/TESTING.md). Statements that cite
+STATUS.md for a result from before 2026-12-22 mean [STATUS-ARCHIVE.md](https://github.com/Slopinux/slopinux/blob/main/docs/STATUS-ARCHIVE.md).
 
 `slopinit-test-run`, `logfwd-test-run` and `slopinit-control-test` test only the sources in `slopinit/`.
 None of them runs `slopinit` itself, which is PID 1. So the program that the recipe builds is only
@@ -9,7 +9,7 @@ built by the tests of the repository, not run (D-274).
 The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs slopinit with `slopctl`,
 `sloplogd`, `sloplog` and others. They stay in `Slopinux/slopinux` (see the end).
 
-- In its own repository `make run-tests` boots Slopinux in QEMU with this build as PID 1, twice; here
+- `make run-tests` boots Slopinux in QEMU with this build as PID 1, twice; in Slopinux/slopinux
   `make run-test-sdk` runs it. `tests/slopinit/boot.sl` checks the mounts, `slopinit-control-test` (the next
   item), a `notify` unit that says it is ready and one that does not, the restart after a failure,
   `requires` and `after`, and that a stopped service has no process. `tests/slopinit/reboot.sl` sends the
@@ -48,7 +48,7 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   table, and a failure cascade crosses a `requires` loop and still fails a diamond of
   dependents once each (D-079). `slop_write_all`, which slopctl and sloplog use to send
   requests (#60), is in sloplibc and tested there
-  ([its tests](../sloplibc/TESTING.md), D-266).
+  ([its tests](https://github.com/Slopinux/slopinux/blob/main/docs/sloplibc/TESTING.md), D-266).
   `libc-test-socket` checks `getsockopt(SO_PEERCRED)` on an accepted Unix connection.
   `run-test-slopinit` and its four variants additionally check: a notify unit that sends
   `READY=1` reaches running; a notify unit that never sends is killed after
@@ -74,7 +74,7 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   the queued record and the overflow drop note must be in the journal (#163).
 - Every boot with a journal also sends the kept requests, with the code of `slopinit-control-test`.
   `POWEROFF` and `REBOOT` end the `-nolog` and the `-reboot` boot. The kept answers are in
-  [slopctl's suite](../slopctl/TESTING.md).
+  [slopctl's suite](https://github.com/Slopinux/slopinux/blob/main/docs/slopctl/TESTING.md).
 - `make run-test-slopinit-reboot` / `-sigterm` / `-sigint` — the same boot with a
   `REBOOT` request, SIGTERM poweroff or SIGINT reboot ending. In the SIGTERM boot the
   selftest first leaves PID 1 waiting for `notify-hang` (`ready_timeout = 3600`), so the
@@ -92,7 +92,8 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
 ## Suites that stay in Slopinux/slopinux
 
 They run it with programs of other components, from `slopinit-selftest/` and `tests/slopinit-selftest/`
-(D-274). After the move they take the pinned package, which has no UBSan build (D-249).
+(D-274). They take the copy of the files there until it is removed, and then the pinned package,
+which has no UBSan build (D-249).
 
 | Suite | Needs |
 |---|---|

@@ -1,7 +1,7 @@
 # slopinit status
 
 Only verified facts, current state only: replace outdated text, do not add a log
-(AGENTS.md §2). Its client `slopctl` has [its own](../slopctl/STATUS.md). Older evidence: [STATUS-ARCHIVE.md](../STATUS-ARCHIVE.md).
+(AGENTS.md §2). Its client `slopctl` has [its own](https://github.com/Slopinux/slopinux/blob/main/docs/slopctl/STATUS.md). Older evidence: [STATUS-ARCHIVE.md](https://github.com/Slopinux/slopinux/blob/main/docs/STATUS-ARCHIVE.md).
 
 ## In progress
 
@@ -62,11 +62,11 @@ Only verified facts, current state only: replace outdated text, do not add a log
 
 ## Next tasks
 
-1. Move to its own repository ([the steps](../DECENTRALIZATION.md#moving-a-component), D-274). The
-   files are ready; the first release there is 0.1.1. Its `sloplogd.header` needs `sloplogd`'s first
-   release from its own repository, and `slopctl` waits for this one (D-272). Nobody has created the
-   repository yet.
-2. Make slopinit allocation-free in PID 1 (owner rule, D-121; the owners' answer of
+1. The first release from this repository, 0.1.1: an owner sets the tag, signs the package and publishes it.
+   0.1.0 was made in Slopinux/slopinux. The repository of `slopctl` pins `slopinit.h` at this tag (D-272).
+2. In Slopinux/slopinux, use the published package and remove the copy of these files
+   ([the steps](https://github.com/Slopinux/slopinux/blob/main/docs/DECENTRALIZATION.md#moving-a-component), D-274).
+3. Make slopinit allocation-free in PID 1 (owner rule, D-121; the owners' answer of
    2026-12-11: "Do it now", a separate pull request; not started): a fixed-size queue for
    forwarded journal records instead of `malloc`, the default environment without
    `setenv`'s heap copy, and unit loading without `opendir`, the configuration parser's

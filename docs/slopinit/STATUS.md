@@ -21,7 +21,8 @@ Only verified facts, current state only: replace outdated text, do not add a log
   successful state save after 128 KiB per output stream during service stop.
   With tty1 stopped by Ctrl-S, PID 1 answered STATUS and sent SIGTERM
   before a keyboard reboot. The console copy has a shared 500 ms wait
-  budget. Journal forwarding continues independently.
+  budget. Journal forwarding continues independently. The frozen-console
+  test passed 40 KVM boots with four concurrent guests.
   KVM also verified a second Ctrl-Alt-Del during a 60-second service
   stop. This emergency restart can lose pending writes. A stalled disk
   was not tested.

@@ -1412,6 +1412,24 @@ static void test_reload_wrong_file(void)
     check(unlink(ENABLED "/bad.conf") == 0, "the link of the test unit is removed");
 }
 
+static void test_restart_pause(void)
+{
+    static const unsigned int one[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
+    static const unsigned int zero[] = { 0, 0, 0, 250, 500, 1000, 2000, 4000, 8000, 16000, 30000 };
+    unsigned int i;
+    int wrong = 0;
+
+    for (i = 0; i < sizeof one / sizeof one[0]; i++)
+        wrong += supervise_restart_pause(1000, i) != one[i];
+    check(wrong == 0, "the pause of one second doubles up to 30 seconds");
+    for (i = 0; i < sizeof zero / sizeof zero[0]; i++)
+        wrong += supervise_restart_pause(0, i) != zero[i];
+    check(wrong == 0, "a restart_delay of 0 gets a pause after three starts");
+    check(supervise_restart_pause(60000, 0) == 60000 && supervise_restart_pause(60000, 9) == 60000 &&
+              supervise_restart_pause(1000, 0xffffffffU) == 30000,
+          "a longer restart_delay stays as it is, and there is no overflow");
+}
+
 /*
  * Required-unit recursion (#59) on a hand-built table. fake_start stands in for
  * supervise_start so nothing forks: it marks the unit running and records the order.
@@ -1613,6 +1631,7 @@ int main(void)
     test_group_snapshot_reload();
     test_reload_planning();
     test_reload_wrong_file();
+    test_restart_pause();
     test_requires_depth();
     test_requires_depth_dependents();
     clear_tree();

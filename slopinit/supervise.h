@@ -45,6 +45,9 @@ void supervise_read(struct service *svc);
 /* Emit buffered partial lines and close the pipes after the child exits. */
 void supervise_close_output(struct service *svc);
 
+/* The pause before a restart after ATTEMPTS runs in a row that ended too soon. */
+unsigned int supervise_restart_pause(unsigned int delay_ms, unsigned int attempts);
+
 /* Start units whose restart timer expired. */
 void supervise_timers(struct service_table *table, int shutting_down);
 

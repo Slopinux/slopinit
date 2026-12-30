@@ -427,3 +427,14 @@ without dispatching more control requests or starting new services.
 - **A `oneshot` with `start_timeout = 0`** may still run for as long as it likes, but its start holds everything else up
   for only 30 s. Then the boot goes on. Units that require it wait, and start when it has ended well. `slopctl start`
   returns after the same 30 s, and the unit is `starting`. This changes D-019 and D-061.
+
+## slopinit-006 — The pause before a restart
+
+- **Date:** 2026-12-30 · **Status:** implemented.
+- **Problem:** the pause doubled with every restart and never went back, also when each run was long. With
+  `restart_delay = 0` it stayed 0, and a missing program was started about 1000 times a second.
+- **Choice:** a run of at least 2 s is a good one: the next pause is `restart_delay` again. After shorter runs it
+  doubles, up to 30 s, or stays at `restart_delay` if that is longer. With `restart_delay = 0` three restarts come at once, then the
+  pause grows from 250 ms.
+- **Why 2 s:** `login` waits 2 s after a wrong password. So nobody waits longer for the login prompt because of
+  mistyped passwords, while a program that cannot run ends within milliseconds.

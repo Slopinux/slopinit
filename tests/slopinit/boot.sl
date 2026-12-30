@@ -210,3 +210,18 @@ case $said in
     *) fail "reload with too many files says '$said'" ;;
 esac
 rm "$units"/x*.conf
+
+# The pause before a restart grows only while a service ends too soon, and then also with
+# restart_delay = 0. Without a pause `quick` would be started thousands of times here.
+printf 'exec = /bin/slopsh\narg = -c\narg = echo run >>/tmp/good; sleep 2\nrestart = always\n' >"$units/good.conf"
+printf 'exec = /bin/slopsh\narg = -c\narg = echo run >>/tmp/quick\nrestart = always\nrestart_delay = 0\nconsole = no\n' \
+    >"$units/quick.conf"
+slopctl reload >/tmp/reload
+slopctl start good
+slopctl start quick
+sleep 14
+slopctl stop quick
+slopctl stop good
+[ "$(grep -c run /tmp/good)" -ge 5 ] || fail "good runs lengthen the pause: $(grep -c run /tmp/good) in 14 s"
+[ "$(grep -c run /tmp/quick)" -le 10 ] || fail "$(grep -c run /tmp/quick) starts in 14 s"
+[ "$(grep -c run /tmp/quick)" -ge 5 ] || fail "only $(grep -c run /tmp/quick) starts in 14 s"

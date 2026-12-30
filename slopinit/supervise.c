@@ -29,6 +29,13 @@
 #define NOTIFY_DIR "/run/slop/notify"
 /* How long the start of a oneshot without a start_timeout holds up everything else. */
 #define ENDLESS_WAIT_MS 30000U
+/* A run of this length was a good one: the pause before the next start is restart_delay again. */
+#define GOOD_RUN_MS 2000U
+/* restart_delay = 0 means at once, but not without an end: after this many starts the pause grows from
+ * RESTART_FIRST_MS. */
+#define RESTART_AT_ONCE 3U
+#define RESTART_FIRST_MS 250U
+#define RESTART_PAUSE_MAX_MS 30000U
 
 static void emit(struct service *svc, const char *stream, const char *data,
                  size_t len)
@@ -576,6 +583,21 @@ static void child_exec(struct service *svc, int in_fd, int out_fd, int err_fd)
 }
 #pragma GCC diagnostic pop
 
+unsigned int supervise_restart_pause(unsigned int delay_ms, unsigned int attempts)
+{
+    unsigned int limit = delay_ms > RESTART_PAUSE_MAX_MS ? delay_ms : RESTART_PAUSE_MAX_MS;
+
+    if (delay_ms == 0) {
+        if (attempts < RESTART_AT_ONCE)
+            return 0;
+        attempts -= RESTART_AT_ONCE;
+        delay_ms = RESTART_FIRST_MS;
+    }
+    for (; attempts > 0 && delay_ms < limit; attempts--)
+        delay_ms *= 2;
+    return delay_ms < limit ? delay_ms : limit;
+}
+
 static void finish_service(struct service_table *table, struct service *svc,
                            int status, int shutting_down)
 {
@@ -610,16 +632,14 @@ static void finish_service(struct service_table *table, struct service *svc,
     }
     if (svc->restart == RESTART_ALWAYS ||
         (svc->restart == RESTART_ON_FAILURE && !clean)) {
-        unsigned int delay = svc->restart_delay_ms;
-        unsigned int shift = svc->restart_attempts;
+        slop_u64 now = slop_now_ms();
+        unsigned int delay;
 
-        if (shift > 4)
-            shift = 4;
-        delay <<= shift;
-        if (delay > 30000U)
-            delay = 30000U;
+        if (now >= svc->start_time_ms + GOOD_RUN_MS)
+            svc->restart_attempts = 0;
+        delay = supervise_restart_pause(svc->restart_delay_ms, svc->restart_attempts);
         svc->state = SERVICE_RESTARTING;
-        svc->restart_at_ms = slop_now_ms() + delay;
+        svc->restart_at_ms = now + delay;
         svc->restart_attempts++;
         slop_log("slopinit: %s exited (%s), restarting in %u ms\n",
                  svc->name, text, delay);

@@ -38,7 +38,9 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
 - `run-test-cad` checks the kernel setting and a SIGINT reboot. `run-test-cad-disk`
   uses `mke2fs` to make a temporary ext4 disk, writes a file in rescue mode,
   and starts a foreground script that announces readiness and waits for input.
-  Only then does QEMU send Ctrl-Alt-Del. The test reads the serial log through
+  Only then does QEMU send Ctrl-Alt-Del. Before the SIGINT reboot message,
+  PID 1 must report stopping and reaping rescue processes, with a positive
+  count and no wait failure or SIGKILL timeout. The test reads the serial log through
   EOF, rejects an early return from `read` and requires `reboot: Restarting system`.
   A panic or poweroff fails the test even on a zero QEMU exit status.
   A second boot reads the saved file.

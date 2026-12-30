@@ -1,6 +1,7 @@
 """Send Ctrl-Alt-Del during a busy rescue shell, then boot the same data disk."""
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import socket
@@ -8,6 +9,14 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+def check_cleanup(log):
+    rescue = log.split(b"\ncad-ready\r\n", 1)[1].split(b"slopinit: SIGINT: reboot", 1)[0]
+    if (b"slopinit: rescue: stopping the processes" not in rescue or
+            not re.search(rb"slopinit: rescue: [1-9][0-9]* leftover process\(es\) ended", rescue) or
+            b"ms after SIGKILL" in rescue or b"waitpid failed" in rescue):
+        raise RuntimeError(f"rescue cleanup incomplete before reboot: {rescue[-1000:]!r}")
 
 
 def boot(args, first):
@@ -37,6 +46,7 @@ def boot(args, first):
                     monitor.connect("monitor")
                     monitor.sendall(b"sendkey ctrl-alt-delete\n")
                     expect(b"slopinit: SIGINT: reboot", 25)
+                    check_cleanup(log)
                     expect(b"slopinit: rebooting", 25)
                 # PID 1 prints "rebooting" before reboot(2). Drain through
                 # EOF: with -no-reboot, even panic=1 can exit QEMU with 0.

@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cad.h"
 #include "control.h"
 #include "logfwd.h"
 #include "rescue.h"
@@ -43,6 +44,7 @@ static int order_count;
 static int signal_fd = -1;
 static int shutting_down;
 static slop_u64 cad_after;
+static int shutdown_request;
 
 static void ensure_dir(const char *path, mode_t mode)
 {
@@ -158,7 +160,7 @@ static void setup_signals(void)
         slop_log("slopinit: cannot disable immediate Ctrl-Alt-Del: errno %d\n", errno);
 }
 
-static void handle_signals(int *shutdown_request)
+static int read_request(void)
 {
     struct signalfd_siginfo info;
 
@@ -169,21 +171,23 @@ static void handle_signals(int *shutdown_request)
             if (errno == EINTR)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return;
+                return 0;
             slop_log("slopinit: signalfd read failed: errno %d\n", errno);
-            return;
+            return 0;
         }
         if (n == 0)
-            return;
+            return 0;
         switch (info.ssi_signo) {
         case SIGTERM:
-            slop_log("slopinit: SIGTERM: poweroff\n");
-            *shutdown_request = 1;
-            break;
-        case SIGINT:
-            slop_log("slopinit: SIGINT: reboot\n");
-            *shutdown_request = 2;
-            return;
+            return 1;
+        case SIGINT: {
+            /* signalfd may deliver SIGINT before a pending SIGTERM.
+             * Preserve poweroff priority without looping on repeats. */
+            sigset_t pending;
+            if (sigpending(&pending) == 0 && sigismember(&pending, SIGTERM) == 1)
+                return 1;
+            return 2;
+        }
         case SIGHUP:
             slop_log("slopinit: SIGHUP ignored (reload is not implemented)\n");
             break;
@@ -193,11 +197,30 @@ static void handle_signals(int *shutdown_request)
             break;
         }
     }
+    return 0;
+}
+
+static void handle_signals(void)
+{
+    if (!shutdown_request)
+        shutdown_request = read_request();
+    if (shutdown_request)
+        slop_log("slopinit: %s\n", shutdown_request == 1 ? "SIGTERM: poweroff" : "SIGINT: reboot");
+}
+
+static void begin_shutdown(void)
+{
+    if (shutting_down)
+        return;
+    shutting_down = 1;
+    cad_after = slop_now_ms() + CAD_QUIET_MS;
+    cad_watch_keys();
 }
 
 /* Linux sends SIGINT for each keyboard repeat, with no release event.
  * Drain repeats during every shutdown, including one requested by slopctl.
- * Only arm the kernel after a quiet interval and an empty pending queue. */
+ * The first repeat can arrive later than the quiet interval. Check
+ * the physical key state before giving the keyboard back to the kernel. */
 static void shutdown_signals(void)
 {
     struct signalfd_siginfo info;
@@ -215,11 +238,28 @@ static void shutdown_signals(void)
             continue;
         }
         if (n < 0 && errno == EAGAIN && now >= cad_after) {
+            if (!cad_keys_released()) {
+                cad_after = now + 50;
+                return;
+            }
+            sigset_t pending;
+            if (sigpending(&pending) != 0 || sigismember(&pending, SIGINT) != 0)
+                return;
             cad_after = 0;
             if (getpid() == 1 && slop_reboot(CAD_ON) != 0)
                 slop_log("slopinit: cannot arm emergency Ctrl-Alt-Del: errno %d\n", errno);
         }
         return;
+    }
+}
+
+static void rescue_cleanup_tick(void)
+{
+    if (!shutdown_request)
+        shutdown_request = read_request();
+    if (shutdown_request) {
+        begin_shutdown();
+        shutdown_signals();
     }
 }
 
@@ -293,8 +333,7 @@ static void finish_filesystems(void)
 
 static void shutdown_system(int command)
 {
-    shutting_down = 1;
-    cad_after = slop_now_ms() + CAD_QUIET_MS;
+    begin_shutdown();
     slop_log("slopinit: %s: stopping services\n",
              command == 2 ? "reboot" : "poweroff");
     /* Send the request and the reason while the journal is still running. */
@@ -324,7 +363,6 @@ static void log_load_errors(void)
 int main(int argc, char **argv)
 {
     struct control_context control;
-    int shutdown_request = 0;
     int control_socket;
     int i;
 
@@ -362,8 +400,8 @@ int main(int argc, char **argv)
      * repair a broken /etc/passwd, /etc/group or /etc/shadow (D-077). A SIGTERM or
      * SIGINT sent to PID 1 from that shell powers off or reboots without units. */
     if (rescue_requested()) {
-        rescue_run();
-        handle_signals(&shutdown_request);
+        rescue_run(rescue_cleanup_tick);
+        handle_signals();
         if (shutdown_request != 0)
             shutdown_system(shutdown_request);
         logfwd_flush();
@@ -385,6 +423,9 @@ int main(int argc, char **argv)
         slop_log("slopinit: control socket unavailable\n");
 
     (void)supervise_start_enabled(&table, order, order_count);
+    handle_signals();
+    if (shutdown_request != 0)
+        shutdown_system(shutdown_request);
     slop_log("slopinit: boot complete (%d unit(s))\n", table.count);
 
     while (!shutting_down) {
@@ -476,7 +517,7 @@ int main(int argc, char **argv)
                     shutdown_request = control.shutdown_request;
             } else if (indexes[i] < 0) {
                 if (fds[i].fd == signal_fd)
-                    handle_signals(&shutdown_request);
+                    handle_signals();
             } else if (indexes[i] < table.count) {
                 struct service *svc = &table.services[indexes[i]];
 

@@ -10,11 +10,14 @@
  * process, at most RESCUE_TERM_WAIT_MS to exit, then SIGKILL and at most
  * RESCUE_KILL_WAIT_MS. Only then does the normal boot continue: units are loaded from
  * the repaired files and the login prompt appears. SIGINT (including Ctrl-Alt-Del)
- * requests a clean restart even with a busy shell. SIGTERM is acted on at shell exit.
+ * requests a clean restart even with a busy shell, and the power button a clean poweroff. SIGTERM is acted on at shell exit.
  *
  * This adds no privilege: whoever can edit the kernel command line can already boot
  * with init=/bin/slopsh. The option only makes that path usable (mounts, a
  * controlling terminal, a clean way back to a normal boot).
+ *
+ * The rescue login at the end of this file is something else (slopinit-005): it comes by itself when no login
+ * service works, so it asks for root's password.
  */
 
 #include <errno.h>
@@ -29,11 +32,15 @@
 #include <unistd.h>
 
 #include "logfwd.h"
+#include "power.h"
 #include "rescue.h"
+#include "service.h"
+#include "supervise.h"
 #include "util.h"
 
 #define RESCUE_OPTION "slop.rescue"
 #define RESCUE_SHELL "/bin/slopsh"
+#define RESCUE_LOGIN "/bin/login"
 #define CMDLINE_MAX 4096
 /* How long the processes left by the rescue shell get to exit after SIGTERM, and how
  * long PID 1 waits for them after SIGKILL, in milliseconds. */
@@ -218,8 +225,10 @@ void rescue_run(void (*cleanup_tick)(void))
             slop_log("slopinit: rescue shell: waitpid failed: errno %d\n", errno);
             return;
         }
-        /* Cleanup services signalfd even while the shell is still alive. */
-        if (sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 1) {
+        /* Cleanup services signalfd, with SIGINT or the SIGTERM of the power button,
+         * even while the shell is still alive. */
+        if (power_button() ||
+            (sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 1)) {
             stop_leftovers(cleanup_tick);
             return;
         }
@@ -236,4 +245,101 @@ void rescue_run(void (*cleanup_tick)(void))
         slop_log("slopinit: rescue shell ended by signal %d; continuing the boot\n",
                  WIFSIGNALED(status) ? WTERMSIG(status) : 0);
     stop_leftovers(cleanup_tick);
+}
+
+static void add_login(struct service_table *table, const char *tty)
+{
+    char name[SLOP_NAME_MAX];
+    struct service *svc;
+
+    if (table->count >= SLOP_MAX_SERVICES || strlen(tty) >= sizeof svc->tty)
+        return;
+    (void)snprintf(name, sizeof name, "rescue-login%s%s", tty[0] != '\0' ? "-" : "", tty);
+    if (service_find(table, name) >= 0)
+        return;
+    svc = service_add(table, name);
+    svc->rescue = 1;
+    svc->enabled = 1;
+    (void)snprintf(svc->description, sizeof svc->description,
+                   "Login of root, because no login service works");
+    (void)snprintf(svc->exec, sizeof svc->exec, RESCUE_LOGIN);
+    (void)snprintf(svc->args[0], sizeof svc->args[0], "root");
+    svc->arg_count = 1;
+    svc->console = SERVICE_CONSOLE_INTERACTIVE;
+    (void)snprintf(svc->tty, sizeof svc->tty, "%s", tty);
+    svc->has_tty = tty[0] != '\0';
+    svc->stop_timeout_ms = 1000;
+    service_build_argv(svc);
+}
+
+/* One for each console of the kernel, such as "tty0 ttyS0", because nobody can know which of them the person
+ * in front of the computer uses. */
+static void add_logins(struct service_table *table)
+{
+    char active[128];
+    char *save = NULL;
+    char *tty;
+    ssize_t n = -1;
+    int fd = open("/sys/class/tty/console/active", O_RDONLY | O_CLOEXEC);
+
+    if (fd >= 0) {
+        n = read(fd, active, sizeof active - 1);
+        (void)close(fd);
+    }
+    active[n > 0 ? n : 0] = '\0';
+    tty = strtok_r(active, " \n", &save);
+    if (tty == NULL)
+        add_login(table, "");
+    for (; tty != NULL; tty = strtok_r(NULL, " \n", &save)) {
+        /* tty0 is the screen that is shown, but Linux never makes it a controlling terminal. */
+        if (strcmp(tty, "tty0") == 0)
+            add_login(table, "tty1");
+        else if (slop_valid_name(tty))
+            add_login(table, tty);
+    }
+}
+
+void rescue_login_check(struct service_table *table, int *order, int *order_count)
+{
+    static int started;
+    int lost = service_login_lost(table);
+    int i;
+
+    if (lost == started)
+        return;
+    started = lost;
+    for (i = 0; i < table->count; i++) {
+        struct service *svc = &table->services[i];
+
+        if (svc->rescue) {
+            svc->restart = lost ? RESTART_ALWAYS : RESTART_NO;
+            if (!lost && svc->state == SERVICE_RESTARTING)
+                svc->state = SERVICE_STOPPED;
+        } else if (lost && svc->console == SERVICE_CONSOLE_INTERACTIVE &&
+                   svc->state == SERVICE_RESTARTING) {
+            /* Its next start would take the terminal away from the rescue login. */
+            svc->state = SERVICE_FAILED;
+        }
+    }
+    if (!lost)
+        return;
+    slop_log_console(1);
+    if (access(RESCUE_LOGIN, X_OK) != 0) {
+        slop_log("slopinit: no login service works, and there is no " RESCUE_LOGIN "\n");
+        return;
+    }
+    slop_log("slopinit: no login service works; log in as root here, repair the files in "
+             "/etc/slop/services and type 'slopctl reload'\n");
+    add_logins(table);
+    table->quiet = 1;
+    i = service_order(table, order, SLOP_MAX_SERVICES);
+    *order_count = i < 0 ? 0 : i;
+    for (i = 0; i < table->count; i++) {
+        struct service *svc = &table->services[i];
+
+        if (svc->rescue) {
+            svc->restart = RESTART_ALWAYS;
+            (void)supervise_start(table, svc, 0);
+        }
+    }
 }

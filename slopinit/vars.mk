@@ -4,14 +4,14 @@ SLOPINIT_OBJS := $(OBJ)/slopinit/main.o $(OBJ)/slopinit/util.o \
                  $(OBJ)/slopinit/service.o $(OBJ)/slopinit/supervise.o \
                  $(OBJ)/slopinit/logfwd.o $(OBJ)/slopinit/control.o \
                  $(OBJ)/slopinit/reload.o $(OBJ)/slopinit/rescue.o \
-                 $(OBJ)/slopinit/cad.o
+                 $(OBJ)/slopinit/power.o $(OBJ)/slopinit/cad.o
 SLOPINIT       := $(BIN)/slopinit
 SLOPINIT_AUDIT := $(BUILD)/.audit-slopinit
 SLOPINIT_TEST  := $(BIN)/slopinit-test
 SLOPINIT_TEST_OBJS := $(OBJ)/tests/slopinit/service-test.o \
                       $(OBJ)/slopinit/service.o $(OBJ)/slopinit/reload.o \
                       $(OBJ)/slopinit/util.o $(OBJ)/slopinit/supervise.o \
-                      $(OBJ)/slopinit/logfwd.o
+                      $(OBJ)/slopinit/logfwd.o $(OBJ)/slopinit/power.o
 SLOPINIT_TEST_AUDIT := $(BUILD)/.audit-slopinit-test
 LOGFWD_TEST       := $(BIN)/logfwd-test
 LOGFWD_TEST_OBJ   := $(OBJ)/tests/slopinit/logfwd-test.o

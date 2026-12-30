@@ -15,18 +15,122 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "logfwd.h"
 #include "service.h"
 #include "slopconfig.h"
 #include "util.h"
 
-static void set_error(struct service_table *table, const char *format, ...)
+#define WARNING "warning: "
+/* A login that ends too soon and with an error so many times in a row does not work. Less would also
+ * count somebody who only closes a root console again and again. */
+#define LOGIN_TRIES 8U
+
+/* A reason is one field of a line in the control protocol, but a service file can hold any byte. */
+static void clean_reason(char *reason)
+{
+    for (; *reason != '\0'; reason++) {
+        if ((unsigned char)*reason < ' ' || *reason == 0x7f)
+            *reason = '?';
+    }
+}
+
+static void set_reason(char reason[SLOP_REASON_MAX], const char *format, va_list ap)
+{
+    (void)vsnprintf(reason, SLOP_REASON_MAX, format, ap);
+    clean_reason(reason);
+}
+
+/* Log an error in the service files. SVC, if it is about one service, cannot be started then. */
+static void set_error(struct service_table *table, struct service *svc,
+                      const char *format, ...)
 {
     va_list ap;
 
     va_start(ap, format);
-    (void)vsnprintf(table->last_error, sizeof table->last_error, format, ap);
+    set_reason(table->last_error, format, ap);
     va_end(ap);
     table->errors++;
+    if (!table->quiet)
+        slop_log("slopinit: %s\n", table->last_error);
+    if (svc == NULL)
+        return;
+    svc->config_error = 1;
+    if (svc->problem[0] == '\0' || strncmp(svc->problem, WARNING, sizeof WARNING - 1) == 0)
+        memcpy(svc->problem, table->last_error, sizeof svc->problem);
+    if (!service_is_active(svc))
+        svc->state = SERVICE_FAILED;
+}
+
+/* Log a mistake that does not keep SVC from starting. */
+static void set_warning(const struct service_table *table, struct service *svc,
+                        const char *format, ...)
+{
+    char text[SLOP_REASON_MAX] = WARNING;
+    va_list ap;
+
+    va_start(ap, format);
+    (void)vsnprintf(text + sizeof WARNING - 1, sizeof text - (sizeof WARNING - 1), format, ap);
+    va_end(ap);
+    clean_reason(text);
+    if (!table->quiet)
+        slop_log("slopinit: %s\n", text);
+    if (svc->problem[0] == '\0')
+        memcpy(svc->problem, text, sizeof svc->problem);
+}
+
+void service_note_failure(struct service *svc, const char *format, ...)
+{
+    va_list ap;
+
+    va_start(ap, format);
+    set_reason(svc->failure, format, ap);
+    va_end(ap);
+}
+
+void service_log_failure(struct service *svc, const char *format, ...)
+{
+    va_list ap;
+
+    va_start(ap, format);
+    set_reason(svc->failure, format, ap);
+    va_end(ap);
+    slop_log("slopinit: %s: %s\n", svc->name, svc->failure);
+}
+
+void service_log(struct service *svc, const char *format, ...)
+{
+    char text[SLOP_REASON_MAX];
+    slop_u64 now = slop_now_ms();
+    va_list ap;
+
+    service_log_left_out(svc);
+    if (svc->log_lines == 0)
+        svc->log_period_ms = now;
+    if (svc->log_lines >= SERVICE_LOG_LINES) {
+        svc->log_left_out++;
+        return;
+    }
+    svc->log_lines++;
+    va_start(ap, format);
+    (void)vsnprintf(text, sizeof text, format, ap);
+    va_end(ap);
+    slop_log("slopinit: %s\n", text);
+}
+
+void service_log_left_out(struct service *svc)
+{
+    if (svc->log_lines == 0 || slop_now_ms() < svc->log_period_ms + SERVICE_LOG_PERIOD_MS)
+        return;
+    if (svc->log_left_out != 0)
+        slop_log("slopinit: %s: %u more messages about it were left out\n", svc->name,
+                 svc->log_left_out);
+    svc->log_lines = 0;
+    svc->log_left_out = 0;
+}
+
+const char *service_reason(const struct service *svc)
+{
+    return svc->failure[0] != '\0' ? svc->failure : svc->problem;
 }
 
 static int has_suffix(const char *text, const char *suffix)
@@ -102,6 +206,21 @@ static int parse_deps(char deps[SLOP_DEP_MAX][SLOP_NAME_MAX], int *count,
         token = strtok_r(NULL, " ,\t", &save);
     }
     return 0;
+}
+
+/* `after` is only an order, so a name that cannot be used is left out and the rest counts. */
+static void parse_after(struct service_table *table, struct service *svc,
+                        const struct slop_config_entry *entry)
+{
+    char *save = NULL;
+    char *token = strtok_r(entry->value, " ,\t", &save);
+
+    while (token != NULL) {
+        if (add_dep(svc->after, &svc->after_count, token) != 0)
+            set_warning(table, svc, "%s:%zu: after '%s' is ignored: %s", entry->path, entry->line,
+                        token, slop_valid_name(token) ? "too many names" : "not a service name");
+        token = strtok_r(NULL, " ,\t", &save);
+    }
 }
 
 static int parse_seconds(const char *value, unsigned int *ms)
@@ -195,8 +314,7 @@ static void sort_supplementary_groups(struct service *svc)
  * that finds nothing leaves errno alone (POSIX, D-075), so errno is cleared first
  * to tell "no such account" from a database that cannot be read.
  */
-static int resolve_identity(struct service *svc, const char *path,
-                            struct service_table *table)
+static int resolve_identity(struct service *svc, char *problem, size_t cap)
 {
     struct passwd *pw;
     struct group *gr;
@@ -210,19 +328,16 @@ static int resolve_identity(struct service *svc, const char *path,
     pw = getpwnam(svc->user);
     if (pw == NULL) {
         if (errno == 0)
-            set_error(table, "%s: user '%s' does not exist", path, svc->user);
+            (void)snprintf(problem, cap, "user '%s' does not exist", svc->user);
         else
-            set_error(table, "%s: user '%s' cannot be resolved: %s", path,
-                      svc->user, lookup_failure(why, sizeof why, errno));
-        svc->state = SERVICE_FAILED;
+            (void)snprintf(problem, cap, "user '%s' cannot be resolved: %s", svc->user,
+                           lookup_failure(why, sizeof why, errno));
         return -1;
     }
     home_len = strlen(pw->pw_dir);
     shell_len = strlen(pw->pw_shell);
     if (home_len >= sizeof svc->home || shell_len >= sizeof svc->shell) {
-        set_error(table, "%s: user '%s' has an over-long home or shell", path,
-                  svc->user);
-        svc->state = SERVICE_FAILED;
+        (void)snprintf(problem, cap, "user '%s' has an over-long home or shell", svc->user);
         return -1;
     }
     memcpy(svc->home, pw->pw_dir, home_len + 1);
@@ -234,11 +349,10 @@ static int resolve_identity(struct service *svc, const char *path,
         gr = getgrnam(svc->group);
         if (gr == NULL) {
             if (errno == 0)
-                set_error(table, "%s: group '%s' does not exist", path, svc->group);
+                (void)snprintf(problem, cap, "group '%s' does not exist", svc->group);
             else
-                set_error(table, "%s: group '%s' cannot be resolved: %s", path,
-                          svc->group, lookup_failure(why, sizeof why, errno));
-            svc->state = SERVICE_FAILED;
+                (void)snprintf(problem, cap, "group '%s' cannot be resolved: %s", svc->group,
+                               lookup_failure(why, sizeof why, errno));
             return -1;
         }
         svc->gid = gr->gr_gid;
@@ -258,6 +372,28 @@ static int resolve_identity(struct service *svc, const char *path,
     } else {
         sort_supplementary_groups(svc);
     }
+    return 0;
+}
+
+/* The accounts can have changed since the definition was loaded, or be gone. A list of groups that
+ * cannot be read now is no reason against it: such a list also stays for a unit with a right file. */
+int service_identity_holds(const struct service *svc, char *problem, size_t cap)
+{
+    static struct service now;
+
+    if (!svc->has_user)
+        return 1;
+    now = *svc;
+    now.group_error = 0;
+    if (resolve_identity(&now, problem, cap) != 0)
+        return 0;
+    if (now.uid == svc->uid && now.gid == svc->gid &&
+        (now.group_count < 0 ? now.group_error != E2BIG
+                             : now.group_count == svc->group_count &&
+                                   memcmp(now.groups, svc->groups, (size_t)now.group_count *
+                                                                       sizeof now.groups[0]) == 0))
+        return 1;
+    (void)snprintf(problem, cap, "user '%s' has other IDs or groups now", svc->user);
     return 0;
 }
 
@@ -292,21 +428,21 @@ static int parse_unit_line(void *context, const struct slop_config_entry *entry)
         (void)snprintf(svc->description, sizeof svc->description, "%s", value);
     } else if (strcmp(key, "exec") == 0) {
         if (parser->saw_exec++) {
-            set_error(table, "%s:%zu: duplicate exec", path, line);
+            set_error(table, svc, "%s:%zu: duplicate exec", path, line);
             return 1;
         }
         if (value[0] != '/' || strlen(value) >= sizeof svc->exec) {
-            set_error(table, "%s:%zu: exec must be an absolute path", path, line);
+            set_error(table, svc, "%s:%zu: exec must be an absolute path", path, line);
             return 1;
         }
         (void)snprintf(svc->exec, sizeof svc->exec, "%s", value);
     } else if (strcmp(key, "arg") == 0) {
         if (svc->arg_count >= SLOP_ARG_MAX) {
-            set_error(table, "%s:%zu: too many args", path, line);
+            set_error(table, svc, "%s:%zu: too many args", path, line);
             return 1;
         }
         if (strlen(value) >= sizeof svc->args[0]) {
-            set_error(table, "%s:%zu: arg too long", path, line);
+            set_error(table, svc, "%s:%zu: arg too long", path, line);
             return 1;
         }
         (void)snprintf(svc->args[svc->arg_count], sizeof svc->args[0], "%s",
@@ -314,7 +450,7 @@ static int parse_unit_line(void *context, const struct slop_config_entry *entry)
         svc->arg_count++;
     } else if (strcmp(key, "type") == 0) {
         if (parser->saw_type++) {
-            set_error(table, "%s:%zu: duplicate type", path, line);
+            set_error(table, svc, "%s:%zu: duplicate type", path, line);
             return 1;
         }
         if (strcmp(value, "simple") == 0)
@@ -324,13 +460,13 @@ static int parse_unit_line(void *context, const struct slop_config_entry *entry)
         else if (strcmp(value, "notify") == 0)
             svc->type = SERVICE_NOTIFY;
         else {
-            set_error(table, "%s:%zu: type must be simple, oneshot or notify",
+            set_error(table, svc, "%s:%zu: type must be simple, oneshot or notify",
                       path, line);
             return 1;
         }
     } else if (strcmp(key, "restart") == 0) {
         if (parser->saw_restart++) {
-            set_error(table, "%s:%zu: duplicate restart", path, line);
+            set_error(table, svc, "%s:%zu: duplicate restart", path, line);
             return 1;
         }
         if (strcmp(value, "no") == 0)
@@ -340,26 +476,26 @@ static int parse_unit_line(void *context, const struct slop_config_entry *entry)
         else if (strcmp(value, "always") == 0)
             svc->restart = RESTART_ALWAYS;
         else {
-            set_error(table, "%s:%zu: restart must be no, on-failure or always",
+            set_error(table, svc, "%s:%zu: restart must be no, on-failure or always",
                       path, line);
             return 1;
         }
     } else if (strcmp(key, "restart_delay") == 0) {
         if (parser->saw_delay++ ||
             parse_seconds(value, &svc->restart_delay_ms) != 0) {
-            set_error(table, "%s:%zu: invalid restart_delay", path, line);
+            set_error(table, svc, "%s:%zu: invalid restart_delay", path, line);
             return 1;
         }
     } else if (strcmp(key, "stop_timeout") == 0) {
         if (parser->saw_stop++ ||
             parse_seconds(value, &svc->stop_timeout_ms) != 0) {
-            set_error(table, "%s:%zu: invalid stop_timeout", path, line);
+            set_error(table, svc, "%s:%zu: invalid stop_timeout", path, line);
             return 1;
         }
     } else if (strcmp(key, "start_timeout") == 0) {
         if (parser->saw_start_timeout++ ||
             parse_seconds(value, &svc->start_timeout_ms) != 0) {
-            set_error(table, "%s:%zu: invalid start_timeout", path, line);
+            set_error(table, svc, "%s:%zu: invalid start_timeout", path, line);
             return 1;
         }
     } else if (strcmp(key, "ready_timeout") == 0) {
@@ -367,75 +503,72 @@ static int parse_unit_line(void *context, const struct slop_config_entry *entry)
             parse_seconds(value, &svc->ready_timeout_ms) != 0 ||
             svc->ready_timeout_ms == 0) {
             /* No "wait forever": PID 1 is synchronous while a unit starts. */
-            set_error(table, "%s:%zu: invalid ready_timeout", path, line);
+            set_error(table, svc, "%s:%zu: invalid ready_timeout", path, line);
             return 1;
         }
     } else if (strcmp(key, "workdir") == 0) {
         if (parser->saw_workdir++ || value[0] != '/' ||
             strlen(value) >= sizeof svc->workdir) {
-            set_error(table, "%s:%zu: workdir must be an absolute path", path,
+            set_error(table, svc, "%s:%zu: workdir must be an absolute path", path,
                       line);
             return 1;
         }
         (void)snprintf(svc->workdir, sizeof svc->workdir, "%s", value);
     } else if (strcmp(key, "user") == 0) {
         if (parser->saw_user++) {
-            set_error(table, "%s:%zu: duplicate user", path, line);
+            set_error(table, svc, "%s:%zu: duplicate user", path, line);
             return 1;
         }
         if (!valid_account_name(value)) {
-            set_error(table, "%s:%zu: invalid user name", path, line);
+            set_error(table, svc, "%s:%zu: invalid user name", path, line);
             return 1;
         }
         (void)snprintf(svc->user, sizeof svc->user, "%s", value);
         svc->has_user = 1;
     } else if (strcmp(key, "group") == 0) {
         if (parser->saw_group++) {
-            set_error(table, "%s:%zu: duplicate group", path, line);
+            set_error(table, svc, "%s:%zu: duplicate group", path, line);
             return 1;
         }
         if (!valid_account_name(value)) {
-            set_error(table, "%s:%zu: invalid group name", path, line);
+            set_error(table, svc, "%s:%zu: invalid group name", path, line);
             return 1;
         }
         (void)snprintf(svc->group, sizeof svc->group, "%s", value);
         svc->has_group = 1;
     } else if (strcmp(key, "console") == 0) {
         if (parser->saw_console++) {
-            set_error(table, "%s:%zu: duplicate console", path, line);
+            set_error(table, svc, "%s:%zu: duplicate console", path, line);
             return 1;
         }
         if (strcmp(value, "interactive") == 0) {
             svc->console = SERVICE_CONSOLE_INTERACTIVE;
         } else if (parse_bool(value, &svc->console) != 0) {
-            set_error(table, "%s:%zu: console must be yes, no or interactive",
+            set_error(table, svc, "%s:%zu: console must be yes, no or interactive",
                       path, line);
             return 1;
         }
     } else if (strcmp(key, "tty") == 0) {
         if (parser->saw_tty++) {
-            set_error(table, "%s:%zu: duplicate tty", path, line);
+            set_error(table, svc, "%s:%zu: duplicate tty", path, line);
             return 1;
         }
         if (!valid_tty_name(value)) {
-            set_error(table, "%s:%zu: tty must be tty1..tty63 or ttyS0..ttyS3",
+            set_error(table, svc, "%s:%zu: tty must be tty1..tty63 or ttyS0..ttyS3",
                       path, line);
             return 1;
         }
         (void)snprintf(svc->tty, sizeof svc->tty, "%s", value);
         svc->has_tty = 1;
     } else if (strcmp(key, "after") == 0) {
-        if (parse_deps(svc->after, &svc->after_count, value) != 0) {
-            set_error(table, "%s:%zu: invalid after list", path, line);
-            return 1;
-        }
+        parse_after(table, svc, entry);
     } else if (strcmp(key, "requires") == 0) {
         if (parse_deps(svc->requires, &svc->requires_count, value) != 0) {
-            set_error(table, "%s:%zu: invalid requires list", path, line);
+            set_error(table, svc, "%s:%zu: invalid requires list", path, line);
             return 1;
         }
     } else {
-        set_error(table, "%s:%zu: unknown key '%s'", path, line, key);
+        set_error(table, svc, "%s:%zu: unknown key '%s'", path, line, key);
         return 1;
     }
     return 0;
@@ -452,30 +585,30 @@ static int parse_unit(struct service *svc, const char *path,
     result = slop_config_parse_file(path, parse_unit_line, &parser, error,
                                     sizeof error);
     if (result < 0) {
-        set_error(table, "%s", error);
+        set_error(table, svc, "%s", error);
         return -1;
     }
     if (result > 0)
         return -1;
 
     if (!parser.saw_exec) {
-        set_error(table, "%s: exec is required", path);
+        set_error(table, svc, "%s: exec is required", path);
         return -1;
     }
     if (svc->type != SERVICE_SIMPLE &&
         svc->console == SERVICE_CONSOLE_INTERACTIVE) {
         /* Boot waits for a oneshot/notify unit; an interactive one would hold PID 1. */
-        set_error(table, "%s: console = interactive is only valid for simple services",
+        set_error(table, svc, "%s: console = interactive is only valid for simple services",
                   path);
         return -1;
     }
     if (svc->has_tty && svc->console != SERVICE_CONSOLE_INTERACTIVE) {
-        set_error(table, "%s: tty requires console = interactive", path);
+        set_error(table, svc, "%s: tty requires console = interactive", path);
         return -1;
     }
     if (svc->type == SERVICE_ONESHOT) {
         if (parser.saw_restart && svc->restart != RESTART_NO) {
-            set_error(table, "%s: oneshot services cannot use restart other than no",
+            set_error(table, svc, "%s: oneshot services cannot use restart other than no",
                       path);
             return -1;
         }
@@ -483,13 +616,13 @@ static int parse_unit(struct service *svc, const char *path,
         if (!parser.saw_start_timeout)
             svc->start_timeout_ms = 30000;
     } else if (parser.saw_start_timeout) {
-        set_error(table, "%s: start_timeout is only valid for oneshot services",
+        set_error(table, svc, "%s: start_timeout is only valid for oneshot services",
                   path);
         return -1;
     }
     if (svc->type != SERVICE_NOTIFY) {
         if (parser.saw_ready_timeout) {
-            set_error(table, "%s: ready_timeout is only valid for notify services",
+            set_error(table, svc, "%s: ready_timeout is only valid for notify services",
                       path);
             return -1;
         }
@@ -497,11 +630,14 @@ static int parse_unit(struct service *svc, const char *path,
         svc->ready_timeout_ms = 30000;
     }
     if (svc->has_group && !svc->has_user) {
-        set_error(table, "%s: group requires user", path);
+        set_error(table, svc, "%s: group requires user", path);
         return -1;
     }
-    if (resolve_identity(svc, path, table) != 0)
+    if (resolve_identity(svc, error, sizeof error) != 0) {
+        set_error(table, svc, "%s: %s", path, error);
+        svc->identity_error = 1;
         return -1;
+    }
 
     return 0;
 }
@@ -516,43 +652,88 @@ void service_build_argv(struct service *svc)
     svc->argv[svc->arg_count + 1] = NULL;
 }
 
+struct service *service_add(struct service_table *table, const char *name)
+{
+    struct service *svc = &table->services[table->count++];
+
+    init_service(svc, name);
+    return svc;
+}
+
 static int add_unit(struct service_table *table, const char *name,
                     const char *path)
 {
     struct service *svc;
 
-    if (table->count >= SLOP_MAX_SERVICES) {
-        set_error(table, "too many services (max %d)", SLOP_MAX_SERVICES);
-        return -1;
-    }
     if (service_find(table, name) >= 0) {
-        set_error(table, "%s: duplicate service name", path);
+        set_error(table, NULL, "%s: duplicate service name", path);
         return -1;
     }
-    svc = &table->services[table->count++];
-    init_service(svc, name);
-    if (parse_unit(svc, path, table) != 0) {
-        svc->config_error = 1;
-        return -1;
-    }
-    return 0;
+    svc = service_add(table, name);
+    return parse_unit(svc, path, table);
 }
 
-static int load_available(struct service_table *table, const char *directory)
+/* The unit files that are read. */
+struct unit_names {
+    struct {
+        char name[SLOP_NAME_MAX];
+        int enabled;
+    } units[SLOP_MAX_UNITS];
+    int count;
+    int left_out;
+    char left_out_names[256];
+};
+
+/* Which files are read must not depend on the order of the directory: those of enabled units come
+ * first, and then their names count. A name behind the last place is left out. */
+static void add_name(struct unit_names *names, const char *name, int enabled)
 {
+    const char *last = name;
+    size_t used = strlen(names->left_out_names);
+    int place = names->count;
+
+    while (place > 0 && (enabled != names->units[place - 1].enabled
+                             ? enabled
+                             : strcmp(name, names->units[place - 1].name) < 0))
+        place--;
+    if (names->count == SLOP_MAX_UNITS) {
+        if (place < SLOP_MAX_UNITS)
+            last = names->units[SLOP_MAX_UNITS - 1].name;
+        names->left_out++;
+        if (used + strlen(last) + 2 < sizeof names->left_out_names)
+            (void)snprintf(names->left_out_names + used, sizeof names->left_out_names - used,
+                           " %s", last);
+        if (place == SLOP_MAX_UNITS)
+            return;
+        names->count--;
+    }
+    memmove(&names->units[place + 1], &names->units[place],
+            (size_t)(names->count - place) * sizeof names->units[0]);
+    (void)snprintf(names->units[place].name, SLOP_NAME_MAX, "%s", name);
+    names->units[place].enabled = enabled;
+    names->count++;
+}
+
+static int load_available(struct service_table *table, const char *directory,
+                          const char *enabled)
+{
+    static struct unit_names names;
+    char path[SLOP_PATH_MAX];
     DIR *dir;
     struct dirent *entry;
+    int i;
 
     dir = opendir(directory);
     if (dir == NULL) {
         if (errno == ENOENT)
             return 0;
-        set_error(table, "%s: cannot open: errno %d", directory, errno);
+        set_error(table, NULL, "%s: cannot open: errno %d", directory, errno);
         return -1;
     }
+    memset(&names, 0, sizeof names);
     while ((entry = readdir(dir)) != NULL) {
         char name[SLOP_NAME_MAX];
-        char path[SLOP_PATH_MAX];
+        struct stat st;
         size_t len;
 
         if (entry->d_name[0] == '.')
@@ -561,24 +742,35 @@ static int load_available(struct service_table *table, const char *directory)
             continue;
         len = strlen(entry->d_name) - 5;
         if (len == 0 || len >= sizeof name) {
-            set_error(table, "%s: invalid unit file name", entry->d_name);
+            set_error(table, NULL, "%s: invalid unit file name", entry->d_name);
             continue;
         }
         memcpy(name, entry->d_name, len);
         name[len] = '\0';
         if (!slop_valid_name(name)) {
-            set_error(table, "%s: invalid service name", name);
+            set_error(table, NULL, "%s: invalid service name", name);
             continue;
         }
-        if (snprintf(path, sizeof path, "%s/%s", directory, entry->d_name) >=
-            (int)sizeof path) {
-            set_error(table, "%s: path too long", entry->d_name);
+        if (snprintf(path, sizeof path, "%s/%s", enabled, entry->d_name) >= (int)sizeof path ||
+            snprintf(path, sizeof path, "%s/%s", directory, entry->d_name) >= (int)sizeof path) {
+            set_error(table, NULL, "%s: path too long", entry->d_name);
             continue;
         }
-        if (add_unit(table, name, path) != 0)
-            continue;
+        (void)snprintf(path, sizeof path, "%s/%s", enabled, entry->d_name);
+        add_name(&names, name, lstat(path, &st) == 0);
     }
     (void)closedir(dir);
+    if (names.left_out > 0) {
+        table->left_out = names.left_out;
+        set_error(table, NULL, "%s: only %d service files are read, %d are left out:%s%s", directory,
+                  SLOP_MAX_UNITS, names.left_out, names.left_out_names,
+                  strlen(names.left_out_names) + SLOP_NAME_MAX >= sizeof names.left_out_names
+                      ? " ..." : "");
+    }
+    for (i = 0; i < names.count; i++) {
+        (void)snprintf(path, sizeof path, "%s/%s.conf", directory, names.units[i].name);
+        (void)add_unit(table, names.units[i].name, path);
+    }
     return 0;
 }
 
@@ -612,7 +804,7 @@ static int load_enabled(struct service_table *table, const char *directory)
     if (dir == NULL) {
         if (errno == ENOENT)
             return 0;
-        set_error(table, "%s: cannot open: errno %d", directory, errno);
+        set_error(table, NULL, "%s: cannot open: errno %d", directory, errno);
         return -1;
     }
     while ((entry = readdir(dir)) != NULL) {
@@ -631,28 +823,30 @@ static int load_enabled(struct service_table *table, const char *directory)
             continue;
         name_len = strlen(entry->d_name) - 5;
         if (name_len == 0 || name_len >= sizeof name) {
-            set_error(table, "%s: invalid enabled unit name", entry->d_name);
+            set_error(table, NULL, "%s: invalid enabled unit name", entry->d_name);
             continue;
         }
         memcpy(name, entry->d_name, name_len);
         name[name_len] = '\0';
         index = service_find(table, name);
         if (index < 0) {
-            set_error(table, "%s: enabled unit has no available definition", name);
+            /* load_available has said it already if the file was left out. */
+            if (table->left_out == 0)
+                set_error(table, NULL, "%s: enabled unit has no available definition", name);
             continue;
         }
         if (snprintf(path, sizeof path, "%s/%s", directory, entry->d_name) >=
             (int)sizeof path) {
-            set_error(table, "%s: enabled path too long", name);
+            set_error(table, NULL, "%s: enabled path too long", name);
             continue;
         }
         if (lstat(path, &st) != 0 || !S_ISLNK(st.st_mode)) {
-            set_error(table, "%s: enabled entry is not a symlink", path);
+            set_error(table, NULL, "%s: enabled entry is not a symlink", path);
             continue;
         }
         len = readlink(path, target, sizeof target - 1);
         if (len < 0 || (size_t)len >= sizeof target - 1) {
-            set_error(table, "%s: cannot read the enabled symlink", path);
+            set_error(table, NULL, "%s: cannot read the enabled symlink", path);
             continue;
         }
         target[len] = '\0';
@@ -660,7 +854,7 @@ static int load_enabled(struct service_table *table, const char *directory)
         if (strcmp(target, expected) == 0) {
             table->services[index].enabled = 1;
         } else {
-            set_error(table, "%s: symlink must point at ../available/%s.conf",
+            set_error(table, NULL, "%s: symlink must point at ../available/%s.conf",
                       path, name);
         }
     }
@@ -688,8 +882,7 @@ static void check_duplicate_ttys(struct service_table *table)
             if (second->enabled && !second->config_error &&
                 second->console == SERVICE_CONSOLE_INTERACTIVE && second->has_tty &&
                 strcmp(first->tty, second->tty) == 0) {
-                second->config_error = 1;
-                set_error(table, "%s: tty %s is already used by enabled unit %s",
+                set_error(table, second, "%s: tty %s is already used by enabled unit %s",
                           second->name, second->tty, first->name);
             }
         }
@@ -703,7 +896,7 @@ int service_load(struct service_table *table, const char *available,
     int result = 0;
 
     memset(table, 0, sizeof *table);
-    if (load_available(table, available) != 0)
+    if (load_available(table, available, enabled) != 0)
         result = -1;
     sort_units(table);
     for (i = 0; i < table->count; i++)
@@ -725,89 +918,159 @@ int service_find(const struct service_table *table, const char *name)
     return -1;
 }
 
-static int dependency_count(const struct service *svc, const char *name)
-{
-    int count = 0;
-    int i;
+/* What unit i has to wait for: edges[i][j] is 0 or how it names unit j. */
+#define EDGE_AFTER 1
+#define EDGE_REQUIRES 2
+static unsigned char edges[SLOP_MAX_SERVICES][SLOP_MAX_SERVICES];
 
-    for (i = 0; i < svc->after_count; i++) {
-        if (strcmp(svc->after[i], name) == 0)
-            count++;
+static void find_edges(struct service_table *table)
+{
+    int i;
+    int d;
+
+    memset(edges, 0, sizeof edges);
+    for (i = 0; i < table->count; i++) {
+        struct service *svc = &table->services[i];
+
+        svc->cycle = 0;
+        for (d = 0; d < svc->after_count; d++) {
+            int other = service_find(table, svc->after[d]);
+
+            if (other < 0)
+                set_warning(table, svc, "%s: after refers to unknown service '%s'",
+                            svc->name, svc->after[d]);
+            else
+                edges[i][other] = EDGE_AFTER;
+        }
+        for (d = 0; d < svc->requires_count; d++) {
+            int other = service_find(table, svc->requires[d]);
+
+            if (other < 0)
+                set_error(table, svc, "%s: requires refers to unknown service '%s'",
+                          svc->name, svc->requires[d]);
+            else
+                edges[i][other] = EDGE_REQUIRES;
+        }
     }
-    for (i = 0; i < svc->requires_count; i++) {
-        if (strcmp(svc->requires[i], name) == 0)
-            count++;
+}
+
+/* A unit that is not in `used` and for which i has to wait, or -1. */
+static int next_edge(const struct service_table *table, const int *used, int i)
+{
+    int j;
+
+    for (j = 0; j < table->count; j++) {
+        if (!used[j] && edges[i][j] != 0)
+            return j;
     }
-    return count;
+    return -1;
+}
+
+/*
+ * Every unit that is not in `used` waits for another one, so there is a circle. If one of its units
+ * only wants to start after the next one, that wish is dropped. A circle of nothing but `requires`
+ * cannot be started: its units are marked and put into `used`.
+ */
+static void break_circle(struct service_table *table, int *used)
+{
+    int path[SLOP_MAX_SERVICES + 1];
+    int place[SLOP_MAX_SERVICES];
+    char text[SLOP_REASON_MAX / 2];
+    size_t length = 0;
+    int count = 0;
+    int first;
+    int i = 0;
+
+    memset(place, -1, sizeof place);
+    while (used[i])
+        i++;
+    while (place[i] < 0) {
+        place[i] = count;
+        path[count++] = i;
+        i = next_edge(table, used, i);
+    }
+    first = place[i];
+    path[count] = i;
+    text[0] = '\0';
+    for (i = first; i <= count && length < sizeof text; i++)
+        length += (size_t)snprintf(text + length, sizeof text - length, "%s%s",
+                                   i == first ? "" : " -> ", table->services[path[i]].name);
+    for (i = first; i < count; i++) {
+        struct service *svc = &table->services[path[i]];
+
+        if (edges[path[i]][path[i + 1]] == EDGE_AFTER) {
+            edges[path[i]][path[i + 1]] = 0;
+            set_warning(table, svc, "%s: after '%s' is ignored, they wait for each other: %s",
+                        svc->name, table->services[path[i + 1]].name, text);
+            return;
+        }
+    }
+    for (i = first; i < count; i++) {
+        struct service *svc = &table->services[path[i]];
+
+        svc->cycle = 1;
+        used[path[i]] = 1;
+        set_error(table, svc, "%s: dependency cycle: %s", svc->name, text);
+    }
 }
 
 int service_order(struct service_table *table, int *order, int max)
 {
-    int indegree[SLOP_MAX_SERVICES];
     int used[SLOP_MAX_SERVICES];
     int count = 0;
     int i;
 
     if (table->count > SLOP_MAX_SERVICES || table->count > max)
         return -1;
-    memset(indegree, 0, sizeof indegree);
     memset(used, 0, sizeof used);
+    find_edges(table);
+    for (;;) {
+        int waiting = 0;
+
+        for (i = 0; i < table->count; i++) {
+            if (used[i])
+                continue;
+            if (next_edge(table, used, i) < 0)
+                break;
+            waiting = 1;
+        }
+        if (i < table->count) {
+            used[i] = 1;
+            order[count++] = i;
+        } else if (waiting) {
+            break_circle(table, used);
+        } else {
+            return count;
+        }
+    }
+}
+
+int service_is_broken(const struct service *svc)
+{
+    return svc->config_error || svc->cycle || svc->identity_error;
+}
+
+int service_login_lost(const struct service_table *table)
+{
+    int lost = table->errors != 0;
+    int units = 0;
+    int i;
 
     for (i = 0; i < table->count; i++) {
-        struct service *svc = &table->services[i];
-        int d;
+        const struct service *svc = &table->services[i];
 
-        svc->cycle = 0;
-        for (d = 0; d < svc->after_count; d++) {
-            if (service_find(table, svc->after[d]) < 0) {
-                set_error(table, "%s: after refers to unknown service '%s'",
-                          svc->name, svc->after[d]);
-                svc->config_error = 1;
-            } else {
-                indegree[i]++;
-            }
-        }
-        for (d = 0; d < svc->requires_count; d++) {
-            if (service_find(table, svc->requires[d]) < 0) {
-                set_error(table, "%s: requires refers to unknown service '%s'",
-                          svc->name, svc->requires[d]);
-                svc->config_error = 1;
-            } else {
-                indegree[i]++;
-            }
-        }
+        if (svc->rescue)
+            continue;
+        units++;
+        if (!svc->enabled || svc->console != SERVICE_CONSOLE_INTERACTIVE)
+            continue;
+        if (!service_is_broken(svc) && svc->state != SERVICE_FAILED &&
+            !(svc->state == SERVICE_RESTARTING && svc->exit_status != 0 &&
+              svc->restart_attempts >= LOGIN_TRIES))
+            return 0;
+        lost = 1;
     }
-
-    for (;;) {
-        int pick = -1;
-
-        for (i = 0; i < table->count; i++) {
-            if (!used[i] && indegree[i] == 0 && !table->services[i].cycle) {
-                pick = i;
-                break;
-            }
-        }
-        if (pick < 0)
-            break;
-        used[pick] = 1;
-        order[count++] = pick;
-        for (i = 0; i < table->count; i++) {
-            if (!used[i])
-                indegree[i] -= dependency_count(&table->services[i],
-                                                table->services[pick].name);
-        }
-    }
-
-    if (count < table->count) {
-        for (i = 0; i < table->count; i++) {
-            if (!used[i]) {
-                table->services[i].cycle = 1;
-                table->services[i].config_error = 1;
-                set_error(table, "%s: dependency cycle", table->services[i].name);
-            }
-        }
-    }
-    return count;
+    return lost || units == 0;
 }
 
 int service_is_active(const struct service *svc)

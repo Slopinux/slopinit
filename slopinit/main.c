@@ -25,6 +25,7 @@
 #include "cad.h"
 #include "control.h"
 #include "logfwd.h"
+#include "power.h"
 #include "rescue.h"
 #include "service.h"
 #include "supervise.h"
@@ -334,6 +335,8 @@ static void finish_filesystems(void)
 static void shutdown_system(int command)
 {
     begin_shutdown();
+    /* The interactive services end now, and people wait for the last line before they switch off. */
+    slop_log_console(1);
     slop_log("slopinit: %s: stopping services\n",
              command == 2 ? "reboot" : "poweroff");
     /* Send the request and the reason while the journal is still running. */
@@ -355,8 +358,7 @@ static void shutdown_system(int command)
 static void log_load_errors(void)
 {
     if (table.errors != 0) {
-        slop_log("slopinit: %d service configuration error(s); last: %s\n",
-                 table.errors, table.last_error);
+        slop_log("slopinit: %d service configuration error(s)\n", table.errors);
     }
 }
 
@@ -408,7 +410,6 @@ int main(int argc, char **argv)
     }
 
     (void)service_load(&table, SERVICES_AVAILABLE, SERVICES_ENABLED);
-    log_load_errors();
     order_count = service_order(&table, order, SLOP_MAX_SERVICES);
     if (order_count < 0)
         order_count = 0;
@@ -429,11 +430,13 @@ int main(int argc, char **argv)
     slop_log("slopinit: boot complete (%d unit(s))\n", table.count);
 
     while (!shutting_down) {
-        struct pollfd fds[2 + SLOP_MAX_SERVICES * 3 + 8];
-        int indexes[2 + SLOP_MAX_SERVICES * 3 + 8];
-        int is_err[2 + SLOP_MAX_SERVICES * 3 + 8];
+        struct pollfd fds[2 + SLOP_MAX_SERVICES * 3 + 8 + POWER_DEVICES + 1];
+        int indexes[2 + SLOP_MAX_SERVICES * 3 + 8 + POWER_DEVICES + 1];
+        int is_err[2 + SLOP_MAX_SERVICES * 3 + 8 + POWER_DEVICES + 1];
         int control_clients[8];
+        int power_devices[POWER_DEVICES];
         int client_count;
+        int device_count;
         int count = 0;
         int timeout = 250;
         int ret;
@@ -464,8 +467,19 @@ int main(int argc, char **argv)
             is_err[count] = 0;
             count++;
         }
+        /* Reads a press, which wakes the poll below up, and turns it into SIGTERM. */
+        (void)power_button();
+        device_count = power_fds(power_devices);
+        for (i = 0; i < device_count; i++) {
+            fds[count].fd = power_devices[i];
+            fds[count].events = POLLIN;
+            fds[count].revents = 0;
+            indexes[count] = -3;
+            is_err[count] = 0;
+            count++;
+        }
         for (i = 0; i < table.count; i++) {
-            if (table.services[i].out_fd >= 0) {
+            if (table.services[i].out_fd >= 0 && !table.services[i].blocked) {
                 fds[count].fd = table.services[i].out_fd;
                 fds[count].events = POLLIN;
                 fds[count].revents = 0;
@@ -473,7 +487,7 @@ int main(int argc, char **argv)
                 is_err[count] = 0;
                 count++;
             }
-            if (table.services[i].err_fd >= 0) {
+            if (table.services[i].err_fd >= 0 && !table.services[i].blocked) {
                 fds[count].fd = table.services[i].err_fd;
                 fds[count].events = POLLIN;
                 fds[count].revents = 0;
@@ -489,6 +503,15 @@ int main(int argc, char **argv)
                 is_err[count] = 2;
                 count++;
             }
+        }
+        /* Only to wake up: the flush below does the rest. */
+        fds[count].fd = logfwd_waiting_fd();
+        if (fds[count].fd >= 0) {
+            fds[count].events = POLLOUT;
+            fds[count].revents = 0;
+            indexes[count] = -4;
+            is_err[count] = 0;
+            count++;
         }
         now = slop_now_ms();
         for (i = 0; i < table.count; i++) {
@@ -516,6 +539,7 @@ int main(int argc, char **argv)
                 if (control.shutdown_request != 0)
                     shutdown_request = control.shutdown_request;
             } else if (indexes[i] < 0) {
+                /* The power button and the logger only wake the loop up. */
                 if (fds[i].fd == signal_fd)
                     handle_signals();
             } else if (indexes[i] < table.count) {
@@ -536,9 +560,11 @@ int main(int argc, char **argv)
             if (shutdown_request != 0)
                 shutdown_system(shutdown_request);
         }
+        rescue_login_check(&table, order, &order_count);
         supervise_reap(&table, shutting_down);
         supervise_timers(&table, shutting_down);
         logfwd_flush();
+        supervise_read_blocked(&table);
     }
     return 0;
 }

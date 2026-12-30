@@ -33,18 +33,33 @@ int supervise_stop(struct service_table *table, struct service *svc);
 /* Stop a unit and every unit that requires it, in reverse dependency order. */
 int supervise_stop_unit(struct service_table *table, int index);
 
+/* Stop a unit as above and start it again, and then the units that were stopped for it, in ORDER.
+ * Returns -1 if one of them does not start; *failed is its index then. */
+int supervise_restart_unit(struct service_table *table, int index, const int *order,
+                           int count, int *failed);
+
 /* Stop all units in reverse order, servicing shutdown signals during waits. */
 void supervise_stop_all(struct service_table *table, const int *order, int count,
                         void (*shutdown_tick)(void));
 
-/* Reap every child and update known units; unknown children are logged as orphans. */
+/* Reap every child and update known units; unknown children are orphans. */
 void supervise_reap(struct service_table *table, int shutting_down);
 
-/* Drain both output pipes of a unit. */
+/* Read both output pipes of a unit as far as the logger has room. When there is none, the unit is `blocked`:
+ * do not poll its pipes then. When the process has ended and all is read, close them. */
 void supervise_read(struct service *svc);
 
-/* Emit buffered partial lines and close the pipes after the child exits. */
+/* Go on with the units that are blocked, if there is room again. */
+void supervise_read_blocked(struct service_table *table);
+
+/* Read the rest at once, also if the logger has no room and something gets lost, and close the pipes. */
 void supervise_close_output(struct service *svc);
+
+/* The pause before a restart after ATTEMPTS runs in a row that ended too soon. */
+unsigned int supervise_restart_pause(unsigned int delay_ms, unsigned int attempts);
+
+/* The unit is no longer to be started when what it requires has ended well. */
+void supervise_cancel_waiting(struct service *svc);
 
 /* Start units whose restart timer expired. */
 void supervise_timers(struct service_table *table, int shutting_down);

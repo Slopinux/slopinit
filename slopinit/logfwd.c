@@ -22,6 +22,10 @@
 
 #define LOG_QUEUE_MAX 65536
 #define SERVICE_QUEUE_MAX (LOG_QUEUE_MAX / 4)
+/* Services leave this to PID 1's own records. */
+#define SERVICES_QUEUE_MAX (LOG_QUEUE_MAX - SERVICE_QUEUE_MAX)
+/* If records of a service have to go, this much from the beginning stays, and the end. */
+#define KEEP_FIRST (SERVICE_QUEUE_MAX / 2)
 #define DROP_NOTE_MAX 512
 
 /* Names survive restarts and table reordering. Both streams share a budget.
@@ -44,6 +48,8 @@ struct log_record {
 
 static int log_fd = -1;
 static int pressure_connect_tried;
+/* Since when the logger has taken nothing although it should; 0 if it does. */
+static slop_u64 stalled_since;
 static void flush_queue(void);
 static struct log_record *head;
 static struct log_record *tail;
@@ -103,6 +109,7 @@ void logfwd_init(void)
     unattributed_dropped = 0;
     log_fd = -1;
     pressure_connect_tried = 0;
+    stalled_since = 0;
 }
 
 static void logfwd_connect(void)
@@ -178,6 +185,89 @@ static struct budget *service_budget(const char *name)
     return unused;
 }
 
+static int fits(const struct budget *budget, size_t total, size_t queue_max)
+{
+    return budget != NULL && total <= SERVICE_QUEUE_MAX - budget->bytes &&
+           queued_bytes <= queue_max && total <= queue_max - queued_bytes;
+}
+
+/* One non-blocking attempt can free the slot or the queue. Without a logger that is a new connection:
+ * try it once per supervisor pass, not once per line. */
+static void flush_under_pressure(void)
+{
+    if (log_fd < 0) {
+        if (pressure_connect_tried)
+            return;
+        pressure_connect_tried = 1;
+    }
+    flush_queue();
+}
+
+int logfwd_room(const char *service)
+{
+    const size_t largest = SLOPLOG_HEADER_MAX + SLOP_LINE_MAX;
+
+    if (fits(service_budget(service), largest, SERVICES_QUEUE_MAX))
+        return 1;
+    flush_under_pressure();
+    if (fits(service_budget(service), largest, SERVICES_QUEUE_MAX))
+        return 1;
+    return stalled_since != 0 && slop_now_ms() - stalled_since >= LOGFWD_PATIENCE_MS;
+}
+
+size_t logfwd_queued(const char *service)
+{
+    const struct budget *budget = service_budget(service);
+
+    return budget != NULL ? budget->bytes : 0;
+}
+
+int logfwd_waiting_fd(void)
+{
+    return head != NULL ? log_fd : -1;
+}
+
+pid_t logfwd_logger_pid(void)
+{
+    struct ucred cred;
+    socklen_t length = sizeof cred;
+
+    if (log_fd < 0 || getsockopt(log_fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) != 0 ||
+        length != sizeof cred)
+        return -1;
+    return cred.pid;
+}
+
+/* Drop records of the service behind the first KEEP_FIRST bytes, the oldest first, until TOTAL bytes fit. */
+static void drop_middle(struct budget *budget, size_t total)
+{
+    struct log_record *previous = NULL;
+    struct log_record *record = head;
+    size_t kept = 0;
+
+    while (record != NULL && !fits(budget, total, LOG_QUEUE_MAX)) {
+        struct log_record *next = record->next;
+
+        if (record->budget == budget)
+            kept += record->len;
+        if (record->budget != budget || record->sent != 0 || kept <= KEEP_FIRST) {
+            previous = record;
+        } else {
+            if (previous == NULL)
+                head = next;
+            else
+                previous->next = next;
+            if (next == NULL)
+                tail = previous;
+            budget->bytes -= record->len;
+            queued_bytes -= record->len;
+            logfwd_drop(budget, record->len);
+            free(record);
+        }
+        record = next;
+    }
+}
+
 void logfwd_record_identity(const char *service, int pid, const char *stream,
                             uid_t uid, gid_t gid, const char *data, size_t len)
 {
@@ -203,20 +293,13 @@ void logfwd_record_identity(const char *service, int pid, const char *stream,
         return;
     total = (size_t)header_len + len;
     struct budget *budget = service_budget(service);
-    if (budget == NULL || total > SERVICE_QUEUE_MAX - budget->bytes ||
-        total > LOG_QUEUE_MAX - queued_bytes) {
-        /* One non-blocking flush can free this service's slot or the queue, so
-         * a normal burst larger than its share still passes while the daemon
-         * is live. Retry once per supervisor pass, not once per line. */
-        if (log_fd >= 0 || !pressure_connect_tried) {
-            if (log_fd < 0)
-                pressure_connect_tried = 1;
-            flush_queue();
-        }
+    if (!fits(budget, total, LOG_QUEUE_MAX)) {
+        flush_under_pressure();
         /* The flush may have freed or reassigned this slot. */
         budget = service_budget(service);
-        if (budget == NULL || total > SERVICE_QUEUE_MAX - budget->bytes ||
-            total > LOG_QUEUE_MAX - queued_bytes) {
+        if (budget != NULL)
+            drop_middle(budget, total);
+        if (!fits(budget, total, LOG_QUEUE_MAX)) {
             logfwd_drop(budget, total);
             return;
         }
@@ -343,6 +426,8 @@ void logfwd_flush(void)
 static void flush_queue(void)
 {
     logfwd_connect();
+    if (log_fd < 0 && stalled_since == 0)
+        stalled_since = slop_now_ms();
     while (log_fd >= 0 && head != NULL) {
         size_t chunk = head->len - head->sent;
         ssize_t n;
@@ -360,6 +445,7 @@ static void flush_queue(void)
         n = send(log_fd, head->data + head->sent, chunk, MSG_NOSIGNAL);
 
         if (n > 0) {
+            stalled_since = 0;
             head->sent += (size_t)n;
             queued_bytes -= (size_t)n;
             if (head->sent == head->len)
@@ -372,8 +458,11 @@ static void flush_queue(void)
         }
         if (n < 0 && errno == EINTR)
             continue;
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (stalled_since == 0)
+                stalled_since = slop_now_ms();
             return;
+        }
         /* A new connection must start at a record boundary. The unsent tail is lost. */
         connection_lost();
         return;
@@ -393,6 +482,13 @@ static void flush_queue(void)
     }
 }
 
+static int console_enabled = 1;
+
+void slop_log_console(int enabled)
+{
+    console_enabled = enabled;
+}
+
 void slop_log(const char *format, ...)
 {
     char message[1024];
@@ -406,6 +502,7 @@ void slop_log(const char *format, ...)
         return;
     if ((size_t)n >= sizeof message)
         n = (int)sizeof message - 1;
-    slop_console_write(message, (size_t)n);
+    if (console_enabled)
+        slop_console_write(message, (size_t)n);
     logfwd_record("slopinit", (int)getpid(), "out", message, (size_t)n);
 }

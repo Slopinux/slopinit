@@ -24,7 +24,11 @@
 #include "util.h"
 
 #define CONTROL_CLIENTS 8
-#define RESPONSE_MAX 16384
+/* The largest answer is that of RELOAD: a line with a reason for each of SLOP_RELOAD_MAX units. slopctl
+ * reads at most 65535 bytes. */
+#define RESPONSE_MAX 65535
+_Static_assert(SLOP_RELOAD_MAX * (SLOP_NAME_MAX + 12 + SLOP_REASON_MAX) + 8 <= RESPONSE_MAX,
+               "every answer to RELOAD fits");
 #define SERVICES_AVAILABLE "/etc/slop/services/available"
 #define SERVICES_ENABLED "/etc/slop/services/enabled"
 
@@ -55,6 +59,15 @@ static int out_printf(char *out, size_t cap, size_t *used, const char *format, .
         return -1;
     *used += (size_t)n;
     return 0;
+}
+
+static void refuse_start(char *out, size_t cap, size_t *used, const char *verb,
+                         const struct service *svc)
+{
+    const char *reason = service_reason(svc);
+
+    (void)out_printf(out, cap, used, "ERR cannot %s %s%s%s\n", verb, svc->name,
+                     reason[0] != '\0' ? ": " : "", reason);
 }
 
 int control_init(void)
@@ -170,7 +183,7 @@ static int enable_unit(struct service_table *table, const char *name, int now,
     }
     table->services[index].enabled = 1;
     if (now && supervise_start_unit(table, index, 1) != 0) {
-        (void)out_printf(out, cap, used, "ERR cannot start %s\n", name);
+        refuse_start(out, cap, used, "start", &table->services[index]);
         return -1;
     }
     (void)out_printf(out, cap, used, "OK\n");
@@ -198,6 +211,7 @@ static int disable_unit(struct service_table *table, const char *name, char *out
         return -1;
     }
     table->services[index].enabled = 0;
+    supervise_cancel_waiting(&table->services[index]);
     (void)out_printf(out, cap, used, "OK\n");
     return 0;
 }
@@ -207,6 +221,8 @@ static void carry_runtime(struct service *dst, const struct service *src)
     dst->state = src->state;
     dst->pid = src->pid;
     dst->exit_status = src->exit_status;
+    memcpy(dst->failure, src->failure, sizeof dst->failure);
+    dst->waiting = src->waiting;
     dst->manual_stop = src->manual_stop;
     dst->stop_failed = src->stop_failed;
     dst->notify_fd = src->notify_fd;
@@ -214,10 +230,18 @@ static void carry_runtime(struct service *dst, const struct service *src)
     dst->notify_used = src->notify_used;
     memcpy(dst->notify_message, src->notify_message, src->notify_used);
     dst->start_time_ms = src->start_time_ms;
+    dst->log_period_ms = src->log_period_ms;
+    dst->log_lines = src->log_lines;
+    dst->log_left_out = src->log_left_out;
     dst->restart_at_ms = src->restart_at_ms;
     dst->restart_attempts = src->restart_attempts;
     dst->out_fd = src->out_fd;
     dst->err_fd = src->err_fd;
+    dst->out_pid = src->out_pid;
+    dst->blocked = src->blocked;
+    dst->blocked_since_ms = src->blocked_since_ms;
+    dst->ended = src->ended;
+    dst->ended_left = src->ended_left;
     memcpy(dst->out_line, src->out_line, sizeof dst->out_line);
     dst->out_len = src->out_len;
     memcpy(dst->err_line, src->err_line, sizeof dst->err_line);
@@ -256,6 +280,14 @@ static int reload_apply(struct control_context *context,
         }
     }
 
+    /* Only an unchanged unit keeps its pipes. */
+    for (i = 0; i < table->count; i++) {
+        struct reload_entry *entry = reload_plan_find(plan, table->services[i].name);
+
+        if (entry != NULL && entry->action != RELOAD_UNCHANGED)
+            supervise_close_output(&table->services[i]);
+    }
+
     memset(&final_table, 0, sizeof final_table);
     if (only == NULL) {
         for (i = 0; i < fresh->count; i++) {
@@ -271,6 +303,14 @@ static int reload_apply(struct control_context *context,
             if (old_index >= 0 && entry != NULL &&
                 entry->action == RELOAD_UNCHANGED)
                 carry_runtime(dst, &table->services[old_index]);
+            if (!dst->enabled)
+                supervise_cancel_waiting(dst);
+        }
+        /* The rescue login has no file. It may be the session that asks for this reload. */
+        for (i = 0; i < table->count; i++) {
+            if (table->services[i].rescue && service_is_active(&table->services[i]) &&
+                service_find(&final_table, table->services[i].name) < 0)
+                final_table.services[final_table.count++] = table->services[i];
         }
         final_table.errors = fresh->errors;
         (void)snprintf(final_table.last_error, sizeof final_table.last_error,
@@ -303,6 +343,7 @@ static int reload_apply(struct control_context *context,
 
     for (i = 0; i < final_table.count; i++)
         service_build_argv(&final_table.services[i]);
+    final_table.quiet = 1;
     *table = final_table;
     {
         int ordered = service_order(table, order, SLOP_MAX_SERVICES);
@@ -319,7 +360,7 @@ static int reload_apply(struct control_context *context,
         if (entry == NULL ||
             (entry->action != RELOAD_START && entry->action != RELOAD_RESTART))
             continue;
-        if (!svc->enabled || svc->config_error || svc->cycle) {
+        if (!svc->enabled || service_is_broken(svc)) {
             entry->failed = 1;
             svc->state = SERVICE_FAILED;
             continue;
@@ -335,8 +376,7 @@ static int reload_apply(struct control_context *context,
         if (blocked) {
             entry->failed = 1;
             svc->state = SERVICE_FAILED;
-            slop_log("slopinit: reload: %s: a required unit is not running\n",
-                     svc->name);
+            service_log_failure(svc, "required unit '%s' is not running", svc->requires[j]);
             continue;
         }
         svc->restart_attempts = 0;
@@ -359,6 +399,8 @@ static const char *reload_result_name(const struct reload_entry *entry)
         return "restarted";
     case RELOAD_UNCHANGED:
         return "unchanged";
+    case RELOAD_REMOVED:
+        return "removed";
     }
     return "unknown";
 }
@@ -377,7 +419,8 @@ static void log_kept_group_snapshot(void *context, const char *name,
  * From the reloaded definitions a unit gets one of: started (new or newly enabled),
  * stopped (disabled or removed), restarted (running definition changed, or an active
  * dependent of one; a change to a stopped unit only updates its definition) or
- * unchanged. NAME restricts the whole reconciliation to that unit and is rejected
+ * unchanged, or removed (it had no process and has no file any more). A running unit whose new file is
+ * wrong keeps running with its old definition and is reported as failed. NAME restricts the whole reconciliation to that unit and is rejected
  * for an unknown or disabled name.
  */
 static void handle_reload(struct control_context *context, const char *name,
@@ -395,14 +438,20 @@ static void handle_reload(struct control_context *context, const char *name,
                              : "directory error");
         return;
     }
+    if (fresh_table.left_out > 0) {
+        /* A service that runs could be among them, and it must not be stopped for that. */
+        (void)out_printf(out, cap, used, "ERR nothing is changed: there are %d service files more than "
+                         "the %d that are read\n", fresh_table.left_out, SLOP_MAX_UNITS);
+        return;
+    }
     (void)service_order(&fresh_table, fresh_order, SLOP_MAX_SERVICES);
-    /* As at boot, configuration errors go to the console and journal: a unit whose
-     * user or group cannot be resolved names the reason, e.g. FILE:LINE (D-077). */
+    /* service_load and service_order have logged each of them. */
     if (fresh_table.errors != 0)
-        slop_log("slopinit: reload: %d service configuration error(s); last: %s\n",
-                 fresh_table.errors, fresh_table.last_error);
+        slop_log("slopinit: reload: %d service configuration error(s)\n",
+                 fresh_table.errors);
     (void)reload_keep_running_groups(&fresh_table, context->table, name,
                                      log_kept_group_snapshot, NULL);
+    reload_keep_running_definitions(&fresh_table, context->table, name);
     memset(&plan, 0, sizeof plan);
     if (name == NULL) {
         if (reload_plan_all(context->table, &fresh_table, &plan) != 0) {
@@ -427,9 +476,22 @@ static void handle_reload(struct control_context *context, const char *name,
         }
     }
     (void)out_printf(out, cap, used, "OK\n");
-    for (i = 0; i < plan.count; i++)
-        (void)out_printf(out, cap, used, "%s\t%s\n", plan.entries[i].name,
-                         reload_result_name(&plan.entries[i]));
+    for (i = 0; i < plan.count; i++) {
+        struct reload_entry *entry = &plan.entries[i];
+        int index = service_find(context->table, entry->name);
+        const char *reason = "it has no file any more";
+
+        if (index >= 0) {
+            const struct service *svc = &context->table->services[index];
+
+            /* A file with an error matters only if the unit is wanted; else it is just told. */
+            if (svc->enabled && (svc->config_error || svc->kept))
+                entry->failed = 1;
+            reason = entry->failed ? service_reason(svc) : svc->problem;
+        }
+        (void)out_printf(out, cap, used, "%s\t%s%s%s\n", entry->name,
+                         reload_result_name(entry), reason[0] != '\0' ? "\t" : "", reason);
+    }
     (void)out_printf(out, cap, used, "END\n");
 }
 
@@ -515,15 +577,18 @@ static void handle_command(struct control_context *context, char *line, char *ou
 
         (void)out_printf(out, cap, used,
                          "OK\nname=%s\nstate=%s\nenabled=%s\npid=%d\nexit=%d\n"
-                         "description=%s\nEND\n",
+                         "description=%s\n",
                          svc->name, service_state_name(svc->state),
                          svc->enabled ? "yes" : "no", (int)svc->pid,
                          svc->exit_status, svc->description);
+        if (service_reason(svc)[0] != '\0')
+            (void)out_printf(out, cap, used, "reason=%s\n", service_reason(svc));
+        (void)out_printf(out, cap, used, "END\n");
         return;
     }
     if (strcmp(command, "START") == 0) {
         if (supervise_start_unit(table, index, 1) != 0)
-            (void)out_printf(out, cap, used, "ERR cannot start %s\n", name);
+            refuse_start(out, cap, used, "start", &table->services[index]);
         else
             (void)out_printf(out, cap, used, "OK\n");
         return;
@@ -536,9 +601,9 @@ static void handle_command(struct control_context *context, char *line, char *ou
         return;
     }
     if (strcmp(command, "RESTART") == 0) {
-        if (supervise_stop_unit(table, index) != 0 ||
-            supervise_start_unit(table, index, 1) != 0)
-            (void)out_printf(out, cap, used, "ERR cannot restart %s\n", name);
+        if (supervise_restart_unit(table, index, context->order, *context->order_count,
+                                   &i) != 0)
+            refuse_start(out, cap, used, "restart", &table->services[i]);
         else
             (void)out_printf(out, cap, used, "OK\n");
         return;
@@ -561,7 +626,7 @@ static void handle_command(struct control_context *context, char *line, char *ou
 static void process_client(struct control_context *context, int slot)
 {
     struct control_client *client = &clients[slot];
-    char response[RESPONSE_MAX];
+    static char response[RESPONSE_MAX];
     size_t used = 0;
     int flags;
 

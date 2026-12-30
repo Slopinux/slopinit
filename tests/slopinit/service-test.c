@@ -239,6 +239,17 @@ static void test_disabled_and_invalid(void)
     check(table.errors >= 6, "invalid units are reported");
     index = service_find(&table, "alpha");
     check(index >= 0 && table.services[index].enabled == 1, "alpha enabled");
+    check(index >= 0 && service_reason(&table.services[index])[0] == '\0',
+          "a valid unit has no reason");
+    index = service_find(&table, "bad");
+    check(index >= 0 && table.services[index].state == SERVICE_FAILED &&
+              strcmp(service_reason(&table.services[index]),
+                     AVAILABLE "/bad.conf:1: exec must be an absolute path") == 0,
+          "an invalid unit is failed and keeps its own error");
+    index = service_find(&table, "missing");
+    check(index >= 0 && strcmp(service_reason(&table.services[index]),
+                               "missing: requires refers to unknown service 'nowhere'") == 0,
+          "so does a unit with an unknown requirement");
     index = service_find(&table, "gamma");
     check(index >= 0 && table.services[index].enabled == 0, "gamma disabled");
     index = service_find(&table, "bad");
@@ -260,6 +271,15 @@ static void test_disabled_and_invalid(void)
     check(index >= 0 && table.services[index].config_error == 1,
           "an unknown console value is invalid");
 
+    /* The reason is a field of a line in the control protocol. */
+    clear_tree();
+    make_tree();
+    write_text(AVAILABLE "/bad.conf", "a\tb\033c = 1\n");
+    (void)service_load(&table, AVAILABLE, ENABLED);
+    check(table.count == 1 && strcmp(service_reason(&table.services[0]),
+                                     AVAILABLE "/bad.conf:1: unknown key 'a?b?c'") == 0,
+          "control characters of a file do not get into the reason");
+
     /* A broken enabled link must not enable the unit. */
     clear_tree();
     make_tree();
@@ -273,25 +293,117 @@ static void test_disabled_and_invalid(void)
           "a wrong enabled target does not enable the unit");
     check(table.errors > 0, "a wrong enabled target is reported");
 
-    /* A cycle is detected and excluded from the order. */
+    /* A cycle of requires is detected and excluded from the order. */
     clear_tree();
     make_tree();
     write_text(AVAILABLE "/cycle-a.conf",
                "exec = /bin/a\n"
-               "after = cycle-b\n");
+               "requires = cycle-b\n");
     write_text(AVAILABLE "/cycle-b.conf",
                "exec = /bin/b\n"
+               "requires = cycle-a\n"
+               "after = cycle-a\n");
+    write_text(AVAILABLE "/gamma.conf",
+               "exec = /bin/c\n"
                "after = cycle-a\n");
     count = service_load(&table, AVAILABLE, ENABLED);
-    check(count == 2, "cycle units load");
+    check(count == 3, "cycle units load");
     {
         int order[SLOP_MAX_SERVICES];
         int ordered = service_order(&table, order, SLOP_MAX_SERVICES);
 
-        check(ordered == 0, "a two-unit cycle has no order");
+        check(ordered == 1 && order[0] == 2 && !service_is_broken(&table.services[2]),
+              "a two-unit cycle of requires has no order, and what comes after it has one");
         check(table.services[0].cycle == 1 && table.services[1].cycle == 1,
               "every unit in the cycle is marked");
-        check(table.errors > 0, "the cycle is reported");
+        check(table.errors > 0 &&
+                  strcmp(service_reason(&table.services[1]),
+                         "cycle-b: dependency cycle: cycle-a -> cycle-b -> cycle-a") == 0,
+              "the cycle is reported");
+    }
+}
+
+static int position(const struct service_table *table, const int *order, int count,
+                    const char *name)
+{
+    int i;
+
+    for (i = 0; i < count; i++) {
+        if (strcmp(table->services[order[i]].name, name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* `after` is only an order: no mistake in it keeps a unit from starting. */
+static void test_after_mistakes(void)
+{
+    static struct service_table table;
+    int order[SLOP_MAX_SERVICES];
+    int broken = 0;
+    int warnings = 0;
+    int count;
+
+    clear_tree();
+    make_tree();
+    write_text(AVAILABLE "/alpha.conf", "exec = /bin/a\nafter = nowhere beta\n");
+    write_text(AVAILABLE "/beta.conf", "exec = /bin/b\nafter = ../x gamma\n");
+    write_text(AVAILABLE "/gamma.conf", "exec = /bin/c\nafter = alpha\nrequires = same\n");
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/d\nafter = keep\n");
+    write_text(AVAILABLE "/same.conf", "exec = /bin/e\nafter = gamma\n");
+    (void)service_load(&table, AVAILABLE, ENABLED);
+    count = service_order(&table, order, SLOP_MAX_SERVICES);
+    check(count == 5 && table.errors == 0, "units with mistakes in after are all ordered");
+    for (int i = 0; i < table.count; i++) {
+        broken += service_is_broken(&table.services[i]);
+        warnings += strncmp(service_reason(&table.services[i]), "warning: ", 9) == 0;
+    }
+    check(broken == 0 && warnings == 4, "such a unit can be started and has a warning");
+    check(strcmp(service_reason(&table.services[0]),
+                 "warning: alpha: after refers to unknown service 'nowhere'") == 0 &&
+              strcmp(service_reason(&table.services[1]), "warning: " AVAILABLE
+                     "/beta.conf:2: after '../x' is ignored: not a service name") == 0,
+          "the warning names an unknown and an invalid name");
+    check(position(&table, order, count, "same") < position(&table, order, count, "gamma"),
+          "a circle never breaks a requires");
+    check(position(&table, order, count, "gamma") < position(&table, order, count, "beta"),
+          "the other after lines of a circle still count");
+}
+
+static void test_too_many_units(void)
+{
+    static struct service_table table;
+    char path[128];
+    char name[16];
+    int i;
+
+    clear_tree();
+    make_tree();
+    for (i = 0; i < SLOP_MAX_UNITS + 6; i++) {
+        (void)snprintf(path, sizeof path, AVAILABLE "/many-%02d.conf", i);
+        write_text(path, "exec = /bin/many\n");
+    }
+    write_text(AVAILABLE "/same.conf", "exec = /bin/same\n");
+    link_unit("same");
+    (void)service_load(&table, AVAILABLE, ENABLED);
+    check(table.count == SLOP_MAX_UNITS && table.left_out == 7,
+          "no more units than the limit are read");
+    check(service_find(&table, "same") >= 0 && table.services[service_find(&table, "same")].enabled,
+          "an enabled unit is read first");
+    for (i = 0; i < SLOP_MAX_UNITS - 1; i++) {
+        (void)snprintf(name, sizeof name, "many-%02d", i);
+        if (service_find(&table, name) < 0)
+            break;
+    }
+    check(i == SLOP_MAX_UNITS - 1, "the others are read in the order of their names");
+    check(strstr(table.last_error, "7 are left out:") != NULL &&
+              strstr(table.last_error, " many-63") != NULL &&
+              strstr(table.last_error, " many-69") != NULL &&
+              strstr(table.last_error, " many-62") == NULL,
+          "the error names the units that are left out");
+    for (i = 0; i < SLOP_MAX_UNITS + 6; i++) {
+        (void)snprintf(path, sizeof path, AVAILABLE "/many-%02d.conf", i);
+        (void)unlink(path);
     }
 }
 
@@ -1238,6 +1350,140 @@ static void test_reload_planning(void)
           "reload action names are stable");
 }
 
+/* A running unit whose file got a mistake before its user. Since its start the account USER is as it
+ * was, or has another UID, or is gone. */
+static void test_kept_identity(const char *user, uid_t uid, const char *problem)
+{
+    static struct service_table tables[3];
+    struct service *svc;
+    char expected[SLOP_REASON_MAX];
+    int i;
+
+    clear_tree();
+    make_tree();
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\nuser = root\n");
+    link_unit("keep");
+    (void)service_load(&tables[0], AVAILABLE, ENABLED);
+    svc = &tables[0].services[0];
+    (void)snprintf(svc->user, sizeof svc->user, "%s", user);
+    svc->uid = uid;
+    svc->enabled = 0; /* It was started by hand, and is enabled at the first reload. */
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\nrestrat = no\nuser = root\n");
+    (void)snprintf(expected, sizeof expected, "%s/keep.conf:2: unknown key 'restrat'; "
+                   "the old definition stays in force%s", AVAILABLE, problem);
+    for (i = 1; i < 3; i++) { /* The next reload must not forget it. */
+        struct reload_plan plan;
+
+        svc->state = SERVICE_RUNNING;
+        svc->pid = 101;
+        (void)service_load(&tables[i], AVAILABLE, ENABLED);
+        reload_keep_running_definitions(&tables[i], &tables[i - 1], NULL);
+        svc = &tables[i].services[0];
+        check(reload_plan_all(&tables[i - 1], &tables[i], &plan) == 0, "a plan with a kept unit builds");
+        expect_action(&plan, "keep", RELOAD_UNCHANGED, "its process is left alone");
+        check(svc->kept && strcmp(svc->problem, expected) == 0, svc->problem);
+        check(service_is_broken(svc) == (problem[0] != '\0'), "it can start again only with a right account");
+    }
+}
+
+/* A running unit whose new file is wrong goes on, and a unit whose file is repaired is started. */
+static void test_reload_wrong_file(void)
+{
+    static struct service_table old;
+    static struct service_table fresh;
+    struct reload_plan plan;
+    int order[SLOP_MAX_SERVICES];
+    struct service *svc;
+
+    clear_tree();
+    make_tree();
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\narg = one\n");
+    write_text(AVAILABLE "/change.conf", "exec = /bin/change\n");
+    write_text(AVAILABLE "/disable.conf", "exec = /bin/disable\n");
+    write_text(AVAILABLE "/drop.conf", "exec = /bin/drop\n");
+    write_text(AVAILABLE "/bad.conf", "exec = bad\n");
+    link_unit("keep");
+    link_unit("change");
+    link_unit("disable");
+    link_unit("bad");
+    (void)service_load(&old, AVAILABLE, ENABLED);
+    (void)service_order(&old, order, SLOP_MAX_SERVICES);
+    old.services[service_find(&old, "keep")].state = SERVICE_RUNNING;
+    old.services[service_find(&old, "keep")].pid = 101;
+    old.services[service_find(&old, "change")].state = SERVICE_RUNNING;
+    old.services[service_find(&old, "change")].pid = 102;
+
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\narg = two\nrestrat = no\n");
+    write_text(AVAILABLE "/change.conf", "exec = /bin/change\nuser = slopinit-no-such-user\n");
+    write_text(AVAILABLE "/disable.conf", "exec = disable\n");
+    write_text(AVAILABLE "/bad.conf", "exec = /bin/bad\n");
+    (void)unlink(AVAILABLE "/drop.conf");
+    (void)service_load(&fresh, AVAILABLE, ENABLED);
+    (void)service_order(&fresh, order, SLOP_MAX_SERVICES);
+    reload_keep_running_definitions(&fresh, &old, "change");
+    check(!fresh.services[service_find(&fresh, "keep")].kept &&
+              fresh.services[service_find(&fresh, "change")].kept,
+          "RELOAD NAME keeps only the definition of NAME");
+    reload_keep_running_definitions(&fresh, &old, NULL);
+    check(reload_plan_all(&old, &fresh, &plan) == 0, "a plan with wrong files builds");
+
+    svc = &fresh.services[service_find(&fresh, "keep")];
+    expect_action(&plan, "keep", RELOAD_UNCHANGED,
+                  "a running unit with a wrong file is left alone");
+    check(svc->kept && !service_is_broken(svc) && strcmp(svc->args[0], "one") == 0 &&
+              svc->pid == 0 && svc->out_fd == -1,
+          "it has its old definition, without the state");
+    check(strcmp(service_reason(svc), AVAILABLE "/keep.conf:3: unknown key 'restrat'; "
+                                      "the old definition stays in force") == 0,
+          "and the reason names the mistake");
+    svc = &fresh.services[service_find(&fresh, "change")];
+    expect_action(&plan, "change", RELOAD_UNCHANGED,
+                  "a running unit whose user is gone is left alone");
+    check(service_is_broken(svc) && supervise_start(&fresh, svc, 0) == -1,
+          "but it is not started again");
+    svc = &fresh.services[service_find(&fresh, "disable")];
+    check(!svc->kept && svc->config_error, "a stopped unit gets no old definition");
+    expect_action(&plan, "bad", RELOAD_START, "a unit whose file was repaired is started");
+    expect_action(&plan, "drop", RELOAD_REMOVED, "a unit that lost its file is removed");
+    check(unlink(ENABLED "/bad.conf") == 0, "the link of the test unit is removed");
+}
+
+/* Users can cause some lines, so each unit has a limit for them. */
+static void test_log_limit(void)
+{
+    static struct service svc;
+    unsigned int i;
+
+    (void)snprintf(svc.name, sizeof svc.name, "login");
+    for (i = 0; i < SERVICE_LOG_LINES + 5; i++)
+        service_log(&svc, "login exited, %u", i);
+    check(svc.log_lines == SERVICE_LOG_LINES && svc.log_left_out == 5,
+          "more lines about a unit than the limit are counted and not logged");
+    service_log_left_out(&svc);
+    check(svc.log_left_out == 5, "the number is not told before the end of the period");
+    svc.log_period_ms -= SERVICE_LOG_PERIOD_MS;
+    service_log(&svc, "login exited again");
+    check(svc.log_lines == 1 && svc.log_left_out == 0, "then it is told, and the next line is logged");
+}
+
+static void test_restart_pause(void)
+{
+    static const unsigned int one[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
+    static const unsigned int zero[] = { 0, 0, 0, 250, 500, 1000, 2000, 4000, 8000, 16000, 30000 };
+    unsigned int i;
+    int wrong = 0;
+
+    for (i = 0; i < sizeof one / sizeof one[0]; i++)
+        wrong += supervise_restart_pause(1000, i) != one[i];
+    check(wrong == 0, "the pause of one second doubles up to 30 seconds");
+    for (i = 0; i < sizeof zero / sizeof zero[0]; i++)
+        wrong += supervise_restart_pause(0, i) != zero[i];
+    check(wrong == 0, "a restart_delay of 0 gets a pause after three starts");
+    check(supervise_restart_pause(60000, 0) == 60000 && supervise_restart_pause(60000, 9) == 60000 &&
+              supervise_restart_pause(1000, 0xffffffffU) == 30000,
+          "a longer restart_delay stays as it is, and there is no overflow");
+}
+
 /*
  * Required-unit recursion (#59) on a hand-built table. fake_start stands in for
  * supervise_start so nothing forks: it marks the unit running and records the order.
@@ -1424,6 +1670,8 @@ int main(void)
 {
     test_valid_units();
     test_disabled_and_invalid();
+    test_after_mistakes();
+    test_too_many_units();
     test_service_identity();
     test_interactive_console();
     test_tty_units();
@@ -1436,6 +1684,13 @@ int main(void)
     test_identity_definition();
     test_group_snapshot_reload();
     test_reload_planning();
+    test_reload_wrong_file();
+    test_kept_identity("root", 0, "");
+    test_kept_identity("root", 1234, ", but it cannot start again: user 'root' has other IDs or groups now");
+    test_kept_identity("slopinit-no-such-user", 1234,
+                       ", but it cannot start again: user 'slopinit-no-such-user' does not exist");
+    test_log_limit();
+    test_restart_pause();
     test_requires_depth();
     test_requires_depth_dependents();
     clear_tree();

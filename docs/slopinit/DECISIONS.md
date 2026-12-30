@@ -417,3 +417,122 @@ the keyboard and never restart a stop already in progress.
 - **Consequences:** `/dev` is lazily detached rather than synchronously unmounted at
   shutdown; its superblock goes away with the last console reference or the reboot.
   `UNEXPECTED_PATTERN` is part of the runner's test-mode interface.
+
+## slopinit-002 — The power button switches the machine off cleanly
+
+- **Date:** 2026-12-30 · **Status:** implemented.
+- **Problem:** the kernel reports the power button at `/dev/input`, but nothing read it.
+- **Choice:** slopinit opens each `/dev/input/event*` that has `KEY_POWER`: the ACPI button, and keyboards with such a
+  key. It looks again whenever `/dev/input` changes. A press becomes SIGTERM to PID 1, so it also ends the start of a
+  service that never finishes. In the rescue shell it acts at once, as Ctrl-Alt-Del does (slopinit-001).
+- **Keyboards:** slopinit never grabs a device, so the desktop and the consoles still get every key. With
+  `EVIOCSMASK` it asks for the power key alone, so PID 1 does not see what is typed.
+- **Limits:** no login is needed, as with the switch of the machine. While a program grabs a keyboard, as the desktop
+  does, the power key of that keyboard does nothing. The button still works.
+
+## slopinit-003 — A reason for each unit that does not work
+
+- **Date:** 2026-12-30 · **Status:** implemented.
+- **Problem:** `slopctl` said only "cannot start NAME", and the journal had only the last of several errors.
+- **Choice:** each unit keeps two texts: what is wrong in its file, and why its last start or run failed. Every
+  error is logged. `START`, `RESTART` and `ENABLE NOW` add the text to `ERR`, `STATUS` has a last line
+  `reason=`, and a line of `RELOAD` a third field. Control characters become `?`.
+- **Compatibility:** nothing else in the answers changes, `exit=` stays a wait status. An older `slopctl` prints the new
+  parts as they are, and a newer one gets none from an older slopinit.
+- **`RELOAD`:** a unit that is enabled and has a wrong file is `failed`. If it is disabled, the reason stands
+  behind `unchanged`, because nothing that should run is affected.
+- **Changed:** `START` of a `oneshot` that ends with an error is now `ERR`. Before, it was `OK`.
+
+## slopinit-004 — A wrong file does not stop a running unit at a reload
+
+- **Date:** 2026-12-30 · **Status:** implemented; changes D-052.
+- **Problem:** `RELOAD` took a file with a mistake for a changed definition. A typing error in the file of a
+  login ended the session of the person who made it, and the login did not come back.
+- **Choice:** a running unit whose new file is wrong keeps its process and its old definition, also for later
+  restarts, until a reload finds a right file. `RELOAD` reports it as `failed` with the reason.
+- **Users:** if the new file or the account database gives no valid user or group, the process goes on, but the unit is not
+  started again after its end. A service never starts with an identity that cannot be resolved now. Each reload also looks up
+  the user and group of the definition that stays, because a mistake in the file can come before its user. If the account is
+  gone, or has another UID, GID or list of groups, the unit does not start again until a reload finds it right. A list of
+  groups that cannot be read stays, as for a right file (D-052).
+- **Repaired files:** an enabled unit that could not start because of its file is started when a reload finds it right.
+- **Removed files:** a running unit is `stopped` as before. One without a process is now `removed`, not `unchanged`.
+
+## slopinit-005 — One wrong service file does not take the logins away
+
+- **Date:** 2026-12-30 · **Status:** implemented; changes D-019 and D-079.
+- **Problem:** a missing or wrong file of a service that the logins name in `after`, a circle, or too many files kept
+  both logins from starting. Only the Live medium could repair that.
+- **`after` is only an order.** A name in it that is unknown or invalid is ignored with a warning. In a circle with an
+  `after`, the first such wish is ignored, counted from the unit whose name comes first, and the warning shows the
+  circle. A circle of nothing but `requires` stays an error of its units. A unit that only comes after them starts.
+- **What stays an error:** every other mistake in a file, an unknown `requires`, and a user, group or program that
+  does not exist. Such a unit does not start.
+- **At most 64 unit files are read:** first those of enabled units, then by name, and not in the order of the directory. The
+  message names those that are left out. A reload then changes nothing, because a unit that runs could be among them.
+- **A `oneshot` with `start_timeout = 0`** may still run for as long as it likes, but its start holds everything else up
+  for only 30 s. Then the boot goes on. Units that require it wait, and start when it has ended well; one that is
+  disabled in the meantime does not. `slopctl start`
+  returns after the same 30 s, and the unit is `starting`. This changes D-019 and D-061.
+- **The rescue login:** if no enabled interactive service works and the service files are to blame, slopinit starts
+  `/bin/login root` on each console of the kernel, as a service `rescue-login-TTY`. A login service does not work if it is
+  broken, has failed, or has ended with an error within 2 s eight times in a row. A login service that works again takes its terminal back,
+  which ends the rescue login there. A system without any interactive service and without errors gets none.
+- **Why it asks for a password:** the shell of `slop.rescue` (D-077) asks for none, because whoever can change
+  the kernel command line has the machine anyway. The rescue login comes by itself, so without a password a
+  mistake in a file would give everybody at the keyboard a root shell. It cannot help if root has no usable password or the account
+  files are damaged: then `slop.rescue` or the Live medium is needed.
+
+## slopinit-006 — The pause before a restart
+
+- **Date:** 2026-12-30 · **Status:** implemented.
+- **Problem:** the pause doubled with every restart and never went back, also when each run was long. With
+  `restart_delay = 0` it stayed 0, and a missing program was started about 1000 times a second.
+- **Choice:** a run of at least 2 s is a good one: the next pause is `restart_delay` again. After shorter runs it
+  doubles, up to 30 s, or stays at `restart_delay` if that is longer. With `restart_delay = 0` three restarts come at once, then the
+  pause grows from 250 ms.
+- **Why 2 s:** `login` waits 2 s after a wrong password. So nobody waits longer for the login prompt because of
+  mistyped passwords, while a program that cannot run ends within milliseconds.
+
+## slopinit-007 — Lines that ordinary users can cause
+
+- **Date:** 2026-12-30 · **Status:** implemented.
+- **Problem:** slopinit wrote a line for every orphan that it reaped. Any user could make thousands of them, which
+  pushed older records out of the part of the journal that is only for the system (D-223).
+- **Choice:** there is no line about an orphan any more. Lines about the end and the automatic restart of a unit,
+  about its start, and about refused readiness messages are limited to 20 in a minute for each unit. One line then says how
+  many were left out. The limit is for each unit, so a busy one does not hide another.
+- **Not limited:** errors in the files, failed starts, timeouts and what `slopctl` asks for: only root causes them.
+
+## slopinit-008 — Lines of slopinit on the console
+
+- **Date:** 2026-12-30 · **Status:** implemented; changes D-019.
+- **Problem:** every `slopctl` command, restart and orphan put a line into the login prompt, the installer's
+  question or the program that ran on the console.
+- **Choice:** when the first unit with `console = interactive` starts, slopinit stops writing on the console. Its lines
+  go to the journal, and what `slopctl` asked for is in the answer. Two things are written again: that no login service
+  works (slopinit-005), and everything from the beginning of the shutdown, with a failure of `reboot(2)`.
+- **Without a journal** the lines are not shown either: the installer has none, and its question was the worst case. This
+  gives up a part of D-019, by which PID 1 always wrote on the console.
+- **Not changed:** the output of a unit with `console = yes`, because its file asks for it.
+
+## slopinit-009 — What happens to output that comes faster than the journal takes it
+
+- **Date:** 2026-12-30 · **Status:** implemented; changes the burst rule of D-019.
+- **Problem:** what did not fit into a unit's 16 KiB was dropped at once, also with a healthy logger. The last lines,
+  usually the error, were the ones that were lost.
+- **The unit waits:** if its share is full, slopinit leaves the output in the pipe. When the pipe is full too, the
+  unit waits in `write`. slopinit itself never waits: it goes on with everything else, and `poll` tells it
+  when the logger takes more. After the end of a process its pipe is read to the end in the same way, up to 256 KiB.
+- **For at most 2 s:** then the output is dropped again, until the logger has all that waits of this unit. This holds
+  for a logger that is dead, that hangs, and that only crawls. Without the limit, a `sloplog` on a paused
+  terminal could stop every service that writes, because `sloplogd` does nothing else while it answers a reader. A
+  oneshot with much output could reach its `start_timeout`, and a boot would take as long as the disk is slow.
+- **A unit that is being stopped does not wait:** it has only `stop_timeout` to write its last lines and save its
+  state (slopinit-001).
+- **What is dropped:** the middle. The first 8 KiB of what waits stay, and the newest lines. A note in the journal has the
+  number of bytes for each unit.
+- **Total:** units use at most 48 of the 64 KiB while they wait, so slopinit's own lines still have a place.
+- **At a start, a restart and the shutdown** slopinit gives the logger up to 1 s for what is left of the output from before.
+- **With `sloplogd` 0.1.1**, which writes about 100 records a second, a long burst still loses its middle. The version with one
+  `fsync` for many records took bursts of 20,000 lines completely.

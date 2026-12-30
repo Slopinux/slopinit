@@ -20,19 +20,33 @@
 #include <unistd.h>
 
 #include "logfwd.h"
+#include "power.h"
 #include "service.h"
 #include "slopinit.h"
 #include "supervise.h"
 #include "util.h"
 
 #define NOTIFY_DIR "/run/slop/notify"
+/* How long the start of a oneshot without a start_timeout holds up everything else. */
+#define ENDLESS_WAIT_MS 30000U
+/* How much is still read of the output of a unit that has ended, if other processes go on writing. */
+#define ENDED_OUTPUT_MAX 262144U
+/* How long a start and the shutdown wait until the logger has the output from before. */
+#define SETTLE_MS 1000U
+/* A run of this length was a good one: the pause before the next start is restart_delay again. */
+#define GOOD_RUN_MS 2000U
+/* restart_delay = 0 means at once, but not without an end: after this many starts the pause grows from
+ * RESTART_FIRST_MS. */
+#define RESTART_AT_ONCE 3U
+#define RESTART_FIRST_MS 250U
+#define RESTART_PAUSE_MAX_MS 30000U
 
 static void emit(struct service *svc, const char *stream, const char *data,
                  size_t len)
 {
     if (len == 0)
         return;
-    logfwd_record_identity(svc->name, (int)svc->pid, stream, svc->uid, svc->gid,
+    logfwd_record_identity(svc->name, (int)svc->out_pid, stream, svc->uid, svc->gid,
                            data, len);
     if (svc->console) {
         char prefix[SLOP_NAME_MAX + 4];
@@ -45,77 +59,157 @@ static void emit(struct service *svc, const char *stream, const char *data,
     }
 }
 
-static void feed(struct service *svc, int is_err, const char *data, size_t len)
+/*
+ * May the next line go to the logger? If not, the unit waits, as a program does that writes into a pipe.
+ * But a logger that is only slow must not hold a unit up for longer than one that hangs: after
+ * LOGFWD_PATIENCE_MS the unit goes on and loses output, until the logger has all that waits.
+ */
+static int may_forward(struct service *svc)
+{
+    slop_u64 now = slop_now_ms();
+
+    if (logfwd_room(svc->name)) {
+        if (logfwd_queued(svc->name) == 0)
+            svc->blocked_since_ms = 0;
+        return 1;
+    }
+    /* A unit that is being stopped has only stop_timeout to write its last lines and save its state. */
+    if (svc->state == SERVICE_STOPPING)
+        return 1;
+    if (svc->blocked_since_ms == 0)
+        svc->blocked_since_ms = now;
+    return now - svc->blocked_since_ms >= LOGFWD_PATIENCE_MS;
+}
+
+/* Forward the whole lines of the buffer; with REST also what is behind the last newline. Returns 0 if
+ * the logger has no room for all of them, unless FORCE. */
+static int take_lines(struct service *svc, int is_err, int rest, int force)
 {
     char *line = is_err ? svc->err_line : svc->out_line;
     size_t *used = is_err ? &svc->err_len : &svc->out_len;
-    size_t i;
+    size_t start = 0;
+    int room = 1;
 
-    for (i = 0; i < len; i++) {
-        line[*used] = data[i];
-        (*used)++;
-        if (data[i] == '\n' || *used == SLOP_LINE_MAX) {
-            emit(svc, is_err ? "err" : "out", line, *used);
-            *used = 0;
-        }
+    while (start < *used) {
+        const char *newline = memchr(line + start, '\n', *used - start);
+        size_t length = newline != NULL ? (size_t)(newline - (line + start)) + 1 : *used - start;
+
+        if (newline == NULL && length < SLOP_LINE_MAX && !rest)
+            break;
+        room = force || may_forward(svc);
+        if (!room)
+            break;
+        emit(svc, is_err ? "err" : "out", line + start, length);
+        start += length;
     }
+    *used -= start;
+    memmove(line, line + start, *used);
+    return room;
 }
 
-static void read_one(struct service *svc, int is_err, unsigned int max_chunks)
+enum output {
+    OUTPUT_MORE,    /* there can be more to read now */
+    OUTPUT_NONE,    /* nothing to read now */
+    OUTPUT_BLOCKED, /* the logger has no room */
+    OUTPUT_END      /* closed */
+};
+
+static enum output read_one(struct service *svc, int is_err, unsigned int max_chunks,
+                            int force)
 {
     int *fd = is_err ? &svc->err_fd : &svc->out_fd;
-    char buffer[1024];
+    char *line = is_err ? svc->err_line : svc->out_line;
+    size_t *used = is_err ? &svc->err_len : &svc->out_len;
     unsigned int chunks = 0;
 
-    while (*fd >= 0 && (max_chunks == 0 || chunks < max_chunks)) {
-        ssize_t n = read(*fd, buffer, sizeof buffer);
+    for (;;) {
+        ssize_t n;
 
+        if (!take_lines(svc, is_err, 0, force))
+            return OUTPUT_BLOCKED;
+        if (*fd < 0)
+            return OUTPUT_END;
+        if (chunks == max_chunks)
+            return OUTPUT_MORE;
+        /* There is room: a full buffer is a line. */
+        n = read(*fd, line + *used, SLOP_LINE_MAX - *used);
         if (n > 0) {
-            feed(svc, is_err, buffer, (size_t)n);
+            *used += (size_t)n;
+            svc->ended_left -= (size_t)n < svc->ended_left ? (size_t)n : svc->ended_left;
             chunks++;
             continue;
         }
         if (n < 0 && errno == EINTR)
             continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            return;
+            return OUTPUT_NONE;
         (void)close(*fd);
         *fd = -1;
     }
 }
 
-void supervise_read(struct service *svc)
+static void close_one(struct service *svc, int is_err)
 {
-    /* Bounded: a writer that never pauses must not starve the main poll loop. */
-    read_one(svc, 0, 16);
-    read_one(svc, 1, 16);
+    int *fd = is_err ? &svc->err_fd : &svc->out_fd;
+
+    if (*fd >= 0)
+        (void)close(*fd);
+    *fd = -1;
 }
 
-static void flush_line(struct service *svc, int is_err)
+void supervise_read(struct service *svc)
 {
-    char *line = is_err ? svc->err_line : svc->out_line;
-    size_t *used = is_err ? &svc->err_len : &svc->out_len;
+    int open = 0;
+    int is_err;
 
-    if (*used > 0) {
-        emit(svc, is_err ? "err" : "out", line, *used);
-        *used = 0;
+    svc->blocked = 0;
+    for (is_err = 0; is_err < 2; is_err++) {
+        /* Bounded: a writer that never pauses must not starve the main poll loop. */
+        enum output output = read_one(svc, is_err, 16, 0);
+
+        if (svc->ended && output != OUTPUT_BLOCKED &&
+            (output != OUTPUT_MORE || svc->ended_left == 0)) {
+            /* That was all of the process that has ended. */
+            if (take_lines(svc, is_err, 1, 0))
+                close_one(svc, is_err);
+            else
+                output = OUTPUT_BLOCKED;
+        }
+        if (output == OUTPUT_BLOCKED)
+            svc->blocked = 1;
+        if (output == OUTPUT_BLOCKED || (is_err ? svc->err_fd : svc->out_fd) >= 0)
+            open = 1;
+    }
+    if (!open)
+        svc->ended = 0;
+}
+
+void supervise_read_blocked(struct service_table *table)
+{
+    static int first;
+    int i;
+
+    /* Another one begins each time, because the first ones can take all the room. */
+    first++;
+    for (i = 0; i < table->count; i++) {
+        struct service *svc = &table->services[(first + i) % table->count];
+
+        if (svc->blocked && may_forward(svc))
+            supervise_read(svc);
     }
 }
 
 void supervise_close_output(struct service *svc)
 {
-    read_one(svc, 0, 256);
-    read_one(svc, 1, 256);
-    flush_line(svc, 0);
-    flush_line(svc, 1);
-    if (svc->out_fd >= 0) {
-        (void)close(svc->out_fd);
-        svc->out_fd = -1;
+    int is_err;
+
+    for (is_err = 0; is_err < 2; is_err++) {
+        (void)read_one(svc, is_err, 256, 1);
+        (void)take_lines(svc, is_err, 1, 1);
+        close_one(svc, is_err);
     }
-    if (svc->err_fd >= 0) {
-        (void)close(svc->err_fd);
-        svc->err_fd = -1;
-    }
+    svc->blocked = 0;
+    svc->ended = 0;
 }
 
 static int make_pipe(int fds[2])
@@ -180,30 +274,27 @@ static int notify_prepare(struct service *svc)
     if (svc->type != SERVICE_NOTIFY)
         return 0;
     if (mkdir(NOTIFY_DIR, 0711) != 0 && errno != EEXIST) {
-        slop_log("slopinit: %s: cannot create %s: errno %d\n", svc->name,
-                 NOTIFY_DIR, errno);
+        service_log_failure(svc, "cannot create %s: errno %d", NOTIFY_DIR, errno);
         return -1;
     }
     if (chmod(NOTIFY_DIR, 0711) != 0) {
-        slop_log("slopinit: %s: cannot set %s mode: errno %d\n", svc->name,
-                 NOTIFY_DIR, errno);
+        service_log_failure(svc, "cannot set %s mode: errno %d", NOTIFY_DIR, errno);
         return -1;
     }
     if (notify_path(svc->name, path, sizeof path) != 0) {
-        slop_log("slopinit: %s: readiness socket path too long\n", svc->name);
+        service_log_failure(svc, "readiness socket path too long");
         return -1;
     }
     (void)unlink(path);
     fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) {
-        slop_log("slopinit: %s: cannot create readiness socket: errno %d\n",
-                 svc->name, errno);
+        service_log_failure(svc, "cannot create readiness socket: errno %d", errno);
         return -1;
     }
     memset(&addr, 0, sizeof addr);
     addr.sun_family = AF_UNIX;
     if (strlen(path) >= sizeof addr.sun_path) {
-        slop_log("slopinit: %s: readiness socket path too long\n", svc->name);
+        service_log_failure(svc, "readiness socket path too long");
         (void)close(fd);
         return -1;
     }
@@ -212,8 +303,7 @@ static int notify_prepare(struct service *svc)
     if (bind(fd, (struct sockaddr *)&addr, len) != 0 ||
         chmod(path, 0600) != 0 || chown(path, svc->uid, svc->gid) != 0 ||
         listen(fd, 4) != 0) {
-        slop_log("slopinit: %s: cannot set up the readiness socket: errno %d\n",
-                 svc->name, errno);
+        service_log_failure(svc, "cannot set up the readiness socket: errno %d", errno);
         (void)close(fd);
         (void)unlink(path);
         return -1;
@@ -317,19 +407,19 @@ static int notify_peer_allowed(struct service *svc, int fd)
     unsigned int session;
 
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) != 0) {
-        slop_log("slopinit: %s: cannot read the readiness peer: errno %d\n",
-                 svc->name, errno);
+        service_log(svc, "%s: cannot read the readiness peer: errno %d",
+                    svc->name, errno);
         return 0;
     }
     if (length != sizeof cred || cred.uid != svc->uid || cred.gid != svc->gid) {
-        slop_log("slopinit: %s: rejected readiness from uid %u gid %u\n",
-                 svc->name, cred.uid, cred.gid);
+        service_log(svc, "%s: rejected readiness from uid %u gid %u",
+                    svc->name, cred.uid, cred.gid);
         return 0;
     }
     if (peer_session(cred.pid, &session) != 0 ||
         session != (unsigned int)svc->pid) {
-        slop_log("slopinit: %s: rejected readiness from pid %d outside the unit\n",
-                 svc->name, (int)cred.pid);
+        service_log(svc, "%s: rejected readiness from pid %d outside the unit",
+                    svc->name, (int)cred.pid);
         return 0;
     }
     return 1;
@@ -374,8 +464,8 @@ int supervise_notify_event(struct service *svc)
 
         if (fd < 0) {
             if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
-                slop_log("slopinit: %s: accept on the readiness socket failed: "
-                         "errno %d\n", svc->name, errno);
+                service_log(svc, "%s: accept on the readiness socket failed: "
+                            "errno %d", svc->name, errno);
             return 0;
         }
         if (!notify_peer_allowed(svc, fd)) {
@@ -577,19 +667,47 @@ static void child_exec(struct service *svc, int in_fd, int out_fd, int err_fd)
 }
 #pragma GCC diagnostic pop
 
+unsigned int supervise_restart_pause(unsigned int delay_ms, unsigned int attempts)
+{
+    unsigned int limit = delay_ms > RESTART_PAUSE_MAX_MS ? delay_ms : RESTART_PAUSE_MAX_MS;
+
+    if (delay_ms == 0) {
+        if (attempts < RESTART_AT_ONCE)
+            return 0;
+        attempts -= RESTART_AT_ONCE;
+        delay_ms = RESTART_FIRST_MS;
+    }
+    for (; attempts > 0 && delay_ms < limit; attempts--)
+        delay_ms *= 2;
+    return delay_ms < limit ? delay_ms : limit;
+}
+
 static void finish_service(struct service_table *table, struct service *svc,
                            int status, int shutting_down)
 {
     int clean = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    char text[SLOP_EXIT_TEXT_MAX];
 
-    supervise_close_output(svc);
+    (void)slop_exit_text(text, status);
+    /* What the pipes still hold is often the reason of the end. It goes to the logger as fast as that takes
+     * it, while the unit already has its new state. */
+    svc->ended = svc->out_fd >= 0 || svc->err_fd >= 0;
+    svc->ended_left = ENDED_OUTPUT_MAX;
+    supervise_read(svc);
     notify_close(svc);
     svc->pid = 0;
     svc->exit_status = status;
+    /* What slopinit did to it, such as a kill after a timeout, says more than how it ended. */
+    if (!clean && !svc->manual_stop && !shutting_down && svc->failure[0] == '\0') {
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
+            service_note_failure(svc, "%s: status 127, maybe because it could not be started",
+                                 svc->exec);
+        else
+            service_note_failure(svc, "ended with %s", text);
+    }
     if (svc->type == SERVICE_ONESHOT) {
         svc->state = clean ? SERVICE_EXITED : SERVICE_FAILED;
-        slop_log("slopinit: %s %s (status %d)\n", svc->name,
-                 clean ? "exited" : "failed", status);
+        slop_log("slopinit: %s %s (%s)\n", svc->name, clean ? "exited" : "failed", text);
         if (!clean && !svc->manual_stop)
             supervise_fail_dependents(table, svc->name);
         return;
@@ -604,24 +722,21 @@ static void finish_service(struct service_table *table, struct service *svc,
     }
     if (!shutting_down && (svc->restart == RESTART_ALWAYS ||
         (svc->restart == RESTART_ON_FAILURE && !clean))) {
-        unsigned int delay = svc->restart_delay_ms;
-        unsigned int shift = svc->restart_attempts;
+        slop_u64 now = slop_now_ms();
+        unsigned int delay;
 
-        if (shift > 4)
-            shift = 4;
-        delay <<= shift;
-        if (delay > 30000U)
-            delay = 30000U;
+        if (now >= svc->start_time_ms + GOOD_RUN_MS)
+            svc->restart_attempts = 0;
+        delay = supervise_restart_pause(svc->restart_delay_ms, svc->restart_attempts);
         svc->state = SERVICE_RESTARTING;
-        svc->restart_at_ms = slop_now_ms() + delay;
+        svc->restart_at_ms = now + delay;
         svc->restart_attempts++;
-        slop_log("slopinit: %s exited (status %d), restarting in %u ms\n",
-                 svc->name, status, delay);
+        service_log(svc, "%s exited (%s), restarting in %u ms",
+                    svc->name, text, delay);
         return;
     }
     svc->state = clean ? SERVICE_EXITED : SERVICE_FAILED;
-    slop_log("slopinit: %s %s (status %d)\n", svc->name,
-             clean ? "exited" : "failed", status);
+    slop_log("slopinit: %s %s (%s)\n", svc->name, clean ? "exited" : "failed", text);
     /* A required unit that goes away leaves its dependents without their gate. The
      * policy is the same for a failed exit and a simple unit that exits cleanly with
      * restart = no: stop the dependents (deepest first) and mark them failed. */
@@ -643,13 +758,11 @@ void supervise_reap(struct service_table *table, int shutting_down)
                     break;
                 }
             }
-            if (index >= 0) {
+            /* The others are orphans. Every user can make as many of them as they like, so there is no
+             * line about them. */
+            if (index >= 0)
                 finish_service(table, &table->services[index], status,
                                shutting_down);
-            } else {
-                slop_log("slopinit: reaped orphan pid %d (status %d)\n",
-                         (int)pid, status);
-            }
             continue;
         }
         if (pid == 0)
@@ -661,56 +774,65 @@ void supervise_reap(struct service_table *table, int shutting_down)
 }
 
 /*
- * Drain every ready service pipe during synchronous start and stop waits.
- * A terminating service may need to finish a blocking write before saving state.
+ * Drain every ready service pipe into the logger during synchronous start and stop waits, for at most
+ * TIMEOUT ms. A terminating service may need to finish a blocking write before saving state.
  */
 static void drain_all_outputs(struct service_table *table, int timeout)
 {
-    struct pollfd fds[SLOP_MAX_SERVICES * 2];
-    int indexes[SLOP_MAX_SERVICES * 2];
-    int errors[SLOP_MAX_SERVICES * 2];
+    struct pollfd fds[SLOP_MAX_SERVICES * 2 + 1];
+    int indexes[SLOP_MAX_SERVICES * 2 + 1];
     int count = 0;
     int ret;
     int i;
 
     for (i = 0; i < table->count; i++) {
         struct service *svc = &table->services[i];
+        int is_err;
 
-        if (svc->out_fd >= 0) {
-            fds[count].fd = svc->out_fd;
+        for (is_err = 0; is_err < 2 && !svc->blocked; is_err++) {
+            int fd = is_err ? svc->err_fd : svc->out_fd;
+
+            if (fd < 0)
+                continue;
+            fds[count].fd = fd;
             fds[count].events = POLLIN;
             fds[count].revents = 0;
             indexes[count] = i;
-            errors[count] = 0;
-            count++;
-        }
-        if (svc->err_fd >= 0) {
-            fds[count].fd = svc->err_fd;
-            fds[count].events = POLLIN;
-            fds[count].revents = 0;
-            indexes[count] = i;
-            errors[count] = 1;
             count++;
         }
     }
-    ret = poll(fds, (nfds_t)count, timeout);
-    if (ret < 0 && errno != EINTR) {
+    fds[count].fd = logfwd_waiting_fd(); /* poll skips -1 */
+    fds[count].events = POLLOUT;
+    fds[count].revents = 0;
+    ret = poll(fds, (nfds_t)count + 1, timeout);
+    if (ret < 0 && errno != EINTR)
         slop_log("slopinit: poll while draining service output failed: errno %d\n",
                  errno);
-        return;
+    for (i = 0; ret > 0 && i < count; i++) {
+        if (fds[i].revents != 0)
+            supervise_read(&table->services[indexes[i]]);
     }
-    if (ret <= 0)
-        return;
-    for (i = 0; i < count; i++) {
-        struct service *svc;
-        int current;
+    logfwd_flush();
+    supervise_read_blocked(table);
+}
 
-        if (fds[i].revents == 0)
-            continue;
-        svc = &table->services[indexes[i]];
-        current = errors[i] ? svc->err_fd : svc->out_fd;
-        if (current == fds[i].fd)
-            supervise_read(svc);
+/* Wait, but not for long, until the logger has the output of SVC, which has ended; without SVC, until it has
+ * everything that is for it. */
+static void settle_outputs(struct service_table *table, const struct service *svc)
+{
+    slop_u64 deadline = slop_now_ms() + SETTLE_MS;
+
+    while (slop_now_ms() < deadline) {
+        int waiting = svc == NULL && logfwd_waiting_fd() >= 0;
+        int i;
+
+        for (i = 0; i < table->count; i++) {
+            if (table->services[i].ended && (svc == NULL || &table->services[i] == svc))
+                waiting = 1;
+        }
+        if (!waiting)
+            return;
+        drain_all_outputs(table, 20);
     }
 }
 
@@ -723,8 +845,7 @@ static int notify_timeout(struct service_table *table, struct service *svc, int 
 {
     slop_u64 kill_deadline = slop_now_ms() + 2000U;
 
-    slop_log("slopinit: %s: readiness timed out after %u ms, killing\n",
-             svc->name, svc->ready_timeout_ms);
+    service_log_failure(svc, "readiness timed out after %u ms, killed", svc->ready_timeout_ms);
     svc->manual_stop = 1;
     svc->stop_failed = 1;
     svc->restart_at_ms = 0;
@@ -734,7 +855,6 @@ static int notify_timeout(struct service_table *table, struct service *svc, int 
         while (svc->pid > 0 && slop_now_ms() < kill_deadline) {
             drain_all_outputs(table, 50);
             supervise_reap(table, 0);
-            logfwd_flush();
         }
     }
     svc->state = SERVICE_FAILED;
@@ -743,7 +863,7 @@ static int notify_timeout(struct service_table *table, struct service *svc, int 
 }
 
 /*
- * PID 1 handles SIGTERM (poweroff) and SIGINT (reboot) through its signalfd, which is
+ * PID 1 handles SIGTERM (poweroff, also for the power button) and SIGINT (reboot) through its signalfd, which is
  * only read from the main loop. A start wait checks for them without consuming them,
  * so a unit that is slow to become ready cannot hold off a shutdown request.
  */
@@ -751,6 +871,7 @@ static int shutdown_pending(void)
 {
     sigset_t pending;
 
+    (void)power_button();
     if (sigpending(&pending) != 0)
         return 0;
     return sigismember(&pending, SIGTERM) == 1 || sigismember(&pending, SIGINT) == 1;
@@ -761,8 +882,7 @@ static int abandon_start(struct service_table *table, struct service *svc)
 {
     slop_u64 kill_deadline = slop_now_ms() + 2000U;
 
-    slop_log("slopinit: %s: shutdown requested while starting, killing\n",
-             svc->name);
+    service_log_failure(svc, "shutdown requested while starting, killed");
     svc->manual_stop = 1;
     svc->restart_at_ms = 0;
     notify_close(svc);
@@ -816,7 +936,9 @@ static int wait_notify_ready(struct service_table *table, struct service *svc)
 
 /*
  * Wait for a oneshot without stopping supervision: drain every service's output and
- * reap children. A oneshot gets start_timeout_ms to finish; a hung one is killed.
+ * reap children. A oneshot gets start_timeout_ms to finish; a hung one is killed. With
+ * start_timeout = 0 it may run for as long as it likes, but PID 1 goes on without it after
+ * ENDLESS_WAIT_MS: then it is still `starting`, and this returns 0.
  */
 static int wait_oneshot_child(struct service_table *table, struct service *svc)
 {
@@ -829,11 +951,15 @@ static int wait_oneshot_child(struct service_table *table, struct service *svc)
 
         if (shutdown_pending())
             return abandon_start(table, svc);
+        if (deadline == 0 && now >= svc->start_time_ms + ENDLESS_WAIT_MS) {
+            slop_log("slopinit: %s: still running after %u ms, going on without it\n",
+                     svc->name, ENDLESS_WAIT_MS);
+            return 0;
+        }
         if (deadline != 0 && now >= deadline) {
             slop_u64 kill_deadline = now + 2000U;
 
-            slop_log("slopinit: %s: start timed out after %u ms, killing\n",
-                     svc->name, svc->start_timeout_ms);
+            service_log_failure(svc, "start timed out after %u ms, killed", svc->start_timeout_ms);
             if (kill(-svc->pid, SIGKILL) != 0)
                 (void)kill(svc->pid, SIGKILL);
             while (svc->pid > 0 && slop_now_ms() < kill_deadline) {
@@ -843,8 +969,7 @@ static int wait_oneshot_child(struct service_table *table, struct service *svc)
             }
             if (svc->pid > 0) {
                 svc->state = SERVICE_FAILED;
-                slop_log("slopinit: %s: still running after the timeout kill\n",
-                         svc->name);
+                service_log_failure(svc, "still running after the timeout kill");
                 return -1;
             }
             return -1;
@@ -853,7 +978,21 @@ static int wait_oneshot_child(struct service_table *table, struct service *svc)
         supervise_reap(table, 0);
         logfwd_flush();
     }
-    return 0;
+    return svc->state == SERVICE_EXITED ? 0 : -1;
+}
+
+/* A terminal can belong to only one session. So a service that wants it back ends the rescue login there. */
+static void free_terminal(struct service_table *table, const struct service *svc)
+{
+    int i;
+
+    for (i = 0; i < table->count; i++) {
+        struct service *login = &table->services[i];
+
+        if (login->rescue && login->pid > 0 &&
+            (!login->has_tty || !svc->has_tty || strcmp(login->tty, svc->tty) == 0))
+            (void)supervise_stop(table, login);
+    }
 }
 
 int supervise_start(struct service_table *table, struct service *svc,
@@ -865,21 +1004,31 @@ int supervise_start(struct service_table *table, struct service *svc,
     /* An interactive unit talks to the console directly: no pipes, nothing to forward. */
     const int interactive = svc->console == SERVICE_CONSOLE_INTERACTIVE;
 
-    if (svc->config_error || svc->cycle)
-        return -1;
     if (svc->pid > 0)
         return 0;
+    svc->failure[0] = '\0';
+    svc->waiting = 0;
+    if (service_is_broken(svc))
+        return -1;
+    if (svc->ended) {
+        settle_outputs(table, svc);
+        supervise_close_output(svc);
+    }
     out[0] = out[1] = err[0] = err[1] = -1;
     if (notify_prepare(svc) != 0) {
         svc->state = SERVICE_FAILED;
         supervise_fail_dependents(table, svc->name);
         return -1;
     }
+    if (interactive && !svc->rescue)
+        free_terminal(table, svc);
+    /* From here on somebody may be typing there. */
+    if (interactive)
+        slop_log_console(0);
     if (!interactive) {
         if (make_pipe(out) != 0) {
             svc->state = SERVICE_FAILED;
-            slop_log("slopinit: %s: cannot create stdout pipe (errno %d)\n",
-                     svc->name, errno);
+            service_log_failure(svc, "cannot create stdout pipe (errno %d)", errno);
             notify_close(svc);
             supervise_fail_dependents(table, svc->name);
             return -1;
@@ -889,8 +1038,7 @@ int supervise_start(struct service_table *table, struct service *svc,
             (void)close(out[1]);
             out[0] = out[1] = -1;
             svc->state = SERVICE_FAILED;
-            slop_log("slopinit: %s: cannot create stderr pipe (errno %d)\n",
-                     svc->name, errno);
+            service_log_failure(svc, "cannot create stderr pipe (errno %d)", errno);
             notify_close(svc);
             supervise_fail_dependents(table, svc->name);
             return -1;
@@ -915,7 +1063,7 @@ int supervise_start(struct service_table *table, struct service *svc,
         if (err[0] >= 0)
             (void)close(err[0]);
         svc->state = SERVICE_FAILED;
-        slop_log("slopinit: %s: fork failed (errno %d)\n", svc->name, errno);
+        service_log_failure(svc, "fork failed (errno %d)", errno);
         notify_close(svc);
         supervise_fail_dependents(table, svc->name);
         return -1;
@@ -924,6 +1072,8 @@ int supervise_start(struct service_table *table, struct service *svc,
     svc->pid = pid;
     svc->out_fd = out[0];
     svc->err_fd = err[0];
+    svc->out_pid = pid;
+    svc->blocked = 0;
     svc->exit_status = 0;
     svc->manual_stop = 0;
     svc->stop_failed = 0;
@@ -932,7 +1082,7 @@ int supervise_start(struct service_table *table, struct service *svc,
     svc->start_time_ms = slop_now_ms();
     svc->state = svc->type == SERVICE_SIMPLE ? SERVICE_RUNNING
                                              : SERVICE_STARTING;
-    slop_log("slopinit: started %s (pid %d)\n", svc->name, (int)pid);
+    service_log(svc, "started %s (pid %d)", svc->name, (int)pid);
 
     if (svc->type == SERVICE_ONESHOT && wait_ready) {
         if (wait_oneshot_child(table, svc) != 0)
@@ -962,6 +1112,9 @@ int supervise_stop(struct service_table *table, struct service *svc)
     slop_u64 kill_deadline;
 
     notify_close(svc);
+    svc->waiting = 0;
+    if (!svc->stop_failed)
+        svc->failure[0] = '\0';
     if (svc->pid <= 0) {
         svc->state = svc->stop_failed ? SERVICE_FAILED : SERVICE_STOPPED;
         return 0;
@@ -998,6 +1151,64 @@ int supervise_stop(struct service_table *table, struct service *svc)
     return 0;
 }
 
+/* Can the unit, which the boot started or left waiting, still come to a good end? */
+static int still_starting(const struct service *svc)
+{
+    return svc->waiting || (svc->type == SERVICE_ONESHOT && svc->state == SERVICE_STARTING);
+}
+
+/* Go through what SVC requires: 1 if all of it is there, 0 if some of it is still starting. If a unit
+ * is down, return -1 and put its name into *down. */
+static int check_requirements(const struct service_table *table, const struct service *svc,
+                              const char **down)
+{
+    int ready = 1;
+    int i;
+
+    for (i = 0; i < svc->requires_count; i++) {
+        int dep = service_find(table, svc->requires[i]);
+
+        *down = svc->requires[i];
+        if (dep < 0)
+            return -1;
+        if (supervise_satisfies(&table->services[dep]))
+            continue;
+        if (!still_starting(&table->services[dep]))
+            return -1;
+        ready = 0;
+    }
+    return ready;
+}
+
+void supervise_cancel_waiting(struct service *svc)
+{
+    if (!svc->waiting)
+        return;
+    svc->waiting = 0;
+    svc->failure[0] = '\0';
+}
+
+static void start_waiting(struct service_table *table, struct service *svc)
+{
+    const char *down = "";
+    int ready;
+
+    if (!svc->enabled) { /* It was to be started only because it was enabled at boot. */
+        supervise_cancel_waiting(svc);
+        return;
+    }
+    ready = check_requirements(table, svc, &down);
+    if (ready == 0)
+        return;
+    if (ready > 0) {
+        (void)supervise_start(table, svc, svc->type != SERVICE_SIMPLE);
+        return;
+    }
+    svc->waiting = 0;
+    svc->state = SERVICE_FAILED;
+    service_log_failure(svc, "required unit '%s' did not start", down);
+}
+
 void supervise_timers(struct service_table *table, int shutting_down)
 {
     slop_u64 now = slop_now_ms();
@@ -1009,15 +1220,18 @@ void supervise_timers(struct service_table *table, int shutting_down)
         int j;
         int missing = 0;
 
+        service_log_left_out(svc);
         if (svc->type == SERVICE_NOTIFY && svc->state == SERVICE_STARTING &&
             svc->pid > 0 && svc->ready_timeout_ms != 0 &&
             now >= svc->start_time_ms + svc->ready_timeout_ms) {
             (void)notify_timeout(table, svc, 0);
             continue;
         }
+        if (svc->waiting && !shutting_down)
+            start_waiting(table, svc);
         if (svc->state != SERVICE_RESTARTING)
             continue;
-        if (shutting_down || now < svc->restart_at_ms)
+        if (shutting_down || now < svc->restart_at_ms || svc->ended)
             continue;
         for (j = 0; j < svc->requires_count; j++) {
             int dep = service_find(table, svc->requires[j]);
@@ -1030,8 +1244,8 @@ void supervise_timers(struct service_table *table, int shutting_down)
         if (missing) {
             svc->state = SERVICE_FAILED;
             svc->manual_stop = 1;
-            slop_log("slopinit: %s: not restarting, a required unit is down\n",
-                     svc->name);
+            service_log_failure(svc, "not restarting, required unit '%s' is down",
+                                svc->requires[j]);
             supervise_fail_dependents(table, svc->name);
             continue;
         }
@@ -1082,8 +1296,14 @@ static int start_requirements(struct service_table *table, struct service *svc,
         if (supervise_satisfies(&table->services[index]))
             continue;
         ret = start_unit_depth(table, index, 1, depth + 1, start);
-        if (ret != 0)
+        if (ret != 0) {
+            const char *reason = service_reason(&table->services[index]);
+
+            if (ret != START_TOO_DEEP)
+                service_log_failure(svc, "the required unit '%s' cannot be started%s%s",
+                                    svc->requires[i], reason[0] != '\0' ? ": " : "", reason);
             return ret;
+        }
     }
     return 0;
 }
@@ -1098,7 +1318,7 @@ static int start_unit_depth(struct service_table *table, int index,
     if (index < 0 || index >= table->count)
         return -1;
     svc = &table->services[index];
-    if (svc->config_error || svc->cycle)
+    if (service_is_broken(svc))
         return -1;
     if (svc->pid > 0 || svc->state == SERVICE_RUNNING)
         return 0;
@@ -1107,6 +1327,7 @@ static int start_unit_depth(struct service_table *table, int index,
      * on the chain fails and takes its active dependents down, as on any failure. */
     if (depth >= SLOP_MAX_SERVICES) {
         svc->state = SERVICE_FAILED;
+        service_note_failure(svc, "its required units form a loop");
         supervise_fail_dependents(table, svc->name);
         return START_TOO_DEEP;
     }
@@ -1115,13 +1336,12 @@ static int start_unit_depth(struct service_table *table, int index,
 
         if (ret == START_TOO_DEEP) {
             svc->state = SERVICE_FAILED;
+            service_note_failure(svc, "its required units form a loop");
             supervise_fail_dependents(table, svc->name);
             return START_TOO_DEEP;
         }
         if (ret != 0) {
             svc->state = SERVICE_FAILED;
-            slop_log("slopinit: %s: a required unit is not available\n",
-                     svc->name);
             supervise_fail_dependents(table, svc->name);
             return -1;
         }
@@ -1134,8 +1354,7 @@ static int start_unit_depth(struct service_table *table, int index,
 
             if (dep < 0 || !supervise_satisfies(&table->services[dep])) {
                 svc->state = SERVICE_FAILED;
-                slop_log("slopinit: %s: required unit '%s' is not running\n",
-                         svc->name, svc->requires[i]);
+                service_log_failure(svc, "required unit '%s' is not running", svc->requires[i]);
                 supervise_fail_dependents(table, svc->name);
                 return -1;
             }
@@ -1173,29 +1392,27 @@ int supervise_start_enabled(struct service_table *table, const int *order,
 
     for (i = 0; i < count; i++) {
         struct service *svc = &table->services[order[i]];
-        int j;
-        int missing = 0;
+        const char *down = "";
+        int ready;
 
         /* A start wait leaves SIGINT/SIGTERM queued for the main loop. */
         if (shutdown_pending())
             break;
         if (!svc->enabled)
             continue;
-        if (svc->config_error || svc->cycle) {
+        if (service_is_broken(svc)) {
             failures++;
             continue;
         }
-        for (j = 0; j < svc->requires_count; j++) {
-            int dep = service_find(table, svc->requires[j]);
-
-            if (dep < 0 || !supervise_satisfies(&table->services[dep])) {
-                missing = 1;
-                break;
-            }
+        ready = check_requirements(table, svc, &down);
+        if (ready == 0) {
+            svc->waiting = 1;
+            service_log_failure(svc, "waits for a required unit");
+            continue;
         }
-        if (missing) {
+        if (ready < 0) {
             svc->state = SERVICE_FAILED;
-            slop_log("slopinit: %s: required unit did not start\n", svc->name);
+            service_log_failure(svc, "required unit '%s' did not start", down);
             supervise_fail_dependents(table, svc->name);
             failures++;
             continue;
@@ -1253,6 +1470,7 @@ static void fail_dependents(struct service_table *table, const char *name,
                      svc->name);
         svc->manual_stop = 1;
         svc->state = SERVICE_FAILED;
+        service_note_failure(svc, "required unit '%s' is down", name);
     }
 }
 
@@ -1276,6 +1494,35 @@ int supervise_stop_unit(struct service_table *table, int index)
     return supervise_stop(table, &table->services[index]);
 }
 
+int supervise_restart_unit(struct service_table *table, int index, const int *order,
+                           int count, int *failed)
+{
+    unsigned char active[SLOP_MAX_SERVICES];
+    int result = 0;
+    int i;
+
+    *failed = index;
+    if (index < 0 || index >= table->count)
+        return -1;
+    for (i = 0; i < table->count; i++)
+        active[i] = (unsigned char)service_is_active(&table->services[i]);
+    if (supervise_stop_unit(table, index) != 0 || supervise_start_unit(table, index, 1) != 0)
+        return -1;
+    for (i = 0; i < count; i++) {
+        int unit = order[i];
+
+        /* Whatever else ended in the meantime was not stopped by this. */
+        if (!active[unit] || service_is_active(&table->services[unit]) ||
+            !table->services[unit].manual_stop)
+            continue;
+        if (supervise_start_unit(table, unit, 1) != 0) {
+            *failed = unit;
+            result = -1;
+        }
+    }
+    return result;
+}
+
 void supervise_stop_all(struct service_table *table, const int *order, int count,
                         void (*tick)(void))
 {
@@ -1286,6 +1533,8 @@ void supervise_stop_all(struct service_table *table, const int *order, int count
         struct service *svc = &table->services[order[i]];
 
         svc->manual_stop = 1;
+        if (svc->pid > 0 && svc->pid == logfwd_logger_pid())
+            settle_outputs(table, NULL);
         if (svc->pid > 0 || svc->state == SERVICE_RUNNING ||
             svc->state == SERVICE_STARTING) {
             (void)supervise_stop(table, svc);

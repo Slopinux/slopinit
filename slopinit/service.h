@@ -6,7 +6,9 @@
 
 #include "util.h"
 
-#define SLOP_MAX_SERVICES 64
+#define SLOP_MAX_UNITS 64                       /* service files that are read */
+#define SLOP_RESCUE_LOGINS 2                    /* services of slopinit itself (rescue.c) */
+#define SLOP_MAX_SERVICES (SLOP_MAX_UNITS + SLOP_RESCUE_LOGINS)
 #define SLOP_NAME_MAX 64
 #define SLOP_PATH_MAX 256
 #define SLOP_ARG_MAX 32
@@ -16,6 +18,7 @@
 #define SLOP_ACCOUNT_MAX 257
 #define SLOP_ID_PATH_MAX 512
 #define SLOP_TTY_MAX 8
+#define SLOP_REASON_MAX (SLOP_PATH_MAX + 128)
 
 enum service_type {
     SERVICE_SIMPLE,
@@ -86,14 +89,21 @@ struct service {
     char requires[SLOP_DEP_MAX][SLOP_NAME_MAX];
     int requires_count;
     int enabled;
+    int rescue;             /* a login that slopinit added itself, without a file (rescue.c) */
     int config_error;
+    char problem[SLOP_REASON_MAX]; /* what is wrong in its file, or empty; with
+                                    * "warning: " it can be started all the same */
     int cycle;
+    int identity_error;     /* the user or group cannot be resolved */
+    int kept;               /* the file is wrong since a reload; this is the definition before */
     int console;            /* SERVICE_CONSOLE_NO, _YES or _INTERACTIVE */
     char tty[SLOP_TTY_MAX]; /* "ttyN" for console = interactive, or empty */
     int has_tty;
     enum service_state state;
     pid_t pid;
     int exit_status;
+    char failure[SLOP_REASON_MAX]; /* why the last start or run failed, or empty */
+    int waiting;            /* at boot: to be started when what it requires has ended well */
     int manual_stop;
     int stop_failed;        /* a stop that must leave the unit failed (notify timeout) */
     int notify_fd;          /* listening readiness socket, -1 when not waiting */
@@ -101,10 +111,19 @@ struct service {
     size_t notify_used;
     char notify_message[4096];
     slop_u64 start_time_ms;
+    /* service_log: the lines of this unit in the present period, and how many of them were left out. */
+    slop_u64 log_period_ms;
+    unsigned int log_lines;
+    unsigned int log_left_out;
     slop_u64 restart_at_ms;
     unsigned int restart_attempts;
     int out_fd;
     int err_fd;
+    pid_t out_pid;          /* whose output it is, also after the end of the process */
+    int blocked;            /* output waits until the logger has taken some */
+    slop_u64 blocked_since_ms; /* since when the logger is behind with this unit, 0 if it is not */
+    int ended;              /* the process has ended, but not all of its output is read */
+    size_t ended_left;      /* how much of it is still read: another process can go on writing */
     char out_line[SLOP_LINE_MAX];
     size_t out_len;
     char err_line[SLOP_LINE_MAX];
@@ -114,23 +133,62 @@ struct service {
 struct service_table {
     struct service services[SLOP_MAX_SERVICES];
     int count;
-    char last_error[SLOP_PATH_MAX + 128];
+    char last_error[SLOP_REASON_MAX];
     int errors;
+    int left_out;           /* service files over the limit */
+    int quiet;              /* do not log the errors: they have been logged already */
 };
 
 /* Load available units and mark those linked from the enabled directory. Returns
- * the number of units, or -1 when a directory itself cannot be read. Per-unit errors
- * are counted in table->errors and the last one is in table->last_error. */
+ * the number of units, or -1 when a directory itself cannot be read. Every error is logged
+ * and counted in table->errors; the last one is in table->last_error, and the first one of a
+ * unit in its problem. */
 int service_load(struct service_table *table, const char *available,
                  const char *enabled);
 
+/* Keep why a start or a run failed, for slopctl; _log_ also logs it with the unit's name. */
+void service_note_failure(struct service *svc, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+void service_log_failure(struct service *svc, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+
+/* Log a line that ordinary users can cause, such as the end and the restart of a login, or a program of a
+ * unit that is not its main process and says that it is ready. Each unit has SERVICE_LOG_LINES of them in
+ * SERVICE_LOG_PERIOD_MS, so that nobody can push other messages out of the journal.
+ * service_log_left_out, called in every round of the main loop, says how many were left out. */
+#define SERVICE_LOG_LINES 20U
+#define SERVICE_LOG_PERIOD_MS 60000U
+void service_log(struct service *svc, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+void service_log_left_out(struct service *svc);
+
+/* Why the unit does not run or cannot be started, or an empty string. */
+const char *service_reason(const struct service *svc);
+
 int service_find(const struct service_table *table, const char *name);
 
-/* Topological order over after/requires. Units in a cycle are marked and excluded;
- * returns the number ordered, or -1 on error. */
+/* Put a unit with the default values behind the others; the caller has made sure of the place. */
+struct service *service_add(struct service_table *table, const char *name);
+
+/* True when nobody can log in or use a console because of mistakes in the service files: of the
+ * enabled interactive units none runs or was stopped on purpose, and at least one is broken, has failed
+ * or ends again and again. A system without such a unit is meant to have none, unless there are errors in the
+ * files or no files at all. */
+int service_login_lost(const struct service_table *table);
+
+/* Topological order over after/requires. `after` is only an order: an unknown name in it is a warning,
+ * and so is a cycle that has an `after`, which is then ignored. Units in a cycle of `requires` are
+ * marked and excluded. Returns the number ordered, or -1 on error. */
 int service_order(struct service_table *table, int *order, int max);
 
 const char *service_state_name(enum service_state state);
+
+/* True when the unit may not be started. */
+int service_is_broken(const struct service *svc);
+
+/* 1 if the user and group of a loaded definition are still the same accounts with the same groups,
+ * else 0 and what is wrong in PROBLEM. */
+int service_identity_holds(const struct service *svc, char *problem, size_t cap);
 
 /* True when the unit has a live process or is being started, stopped or restarted. */
 int service_is_active(const struct service *svc);

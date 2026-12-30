@@ -36,12 +36,14 @@
 /* Linux reboot(2) commands absent from this SDK's sys/reboot.h. */
 #define CAD_OFF 0U
 #define CAD_ON 0x89abcdefU
+#define CAD_QUIET_MS 500U
 
 static struct service_table table;
 static int order[SLOP_MAX_SERVICES];
 static int order_count;
 static int signal_fd = -1;
 static int shutting_down;
+static slop_u64 cad_after;
 
 static void ensure_dir(const char *path, mode_t mode)
 {
@@ -180,14 +182,9 @@ static void handle_signals(int *shutdown_request)
             *shutdown_request = 1;
             break;
         case SIGINT:
-            /* Only a kernel-delivered first press arms an emergency
-             * second press. A control command or kill(1) must not turn
-             * the first keyboard request into an unsynced restart. */
-            if (info.ssi_pid == 0 && getpid() == 1 && slop_reboot(CAD_ON) != 0)
-                slop_log("slopinit: cannot arm emergency Ctrl-Alt-Del: errno %d\n", errno);
             slop_log("slopinit: SIGINT: reboot\n");
             *shutdown_request = 2;
-            break;
+            return;
         case SIGHUP:
             slop_log("slopinit: SIGHUP ignored (reload is not implemented)\n");
             break;
@@ -199,7 +196,35 @@ static void handle_signals(int *shutdown_request)
     }
 }
 
-static void shutdown_system(int command)
+/* Linux sends SIGINT for each keyboard repeat, with no release event.
+ * Drain repeats during every shutdown, including one requested by slopctl.
+ * Only arm the kernel after a quiet interval and an empty pending queue. */
+static void shutdown_signals(void)
+{
+    struct signalfd_siginfo info;
+
+    if (cad_after == 0 || signal_fd < 0)
+        return;
+    /* A signal flood must not keep us from stopping services or syncing. */
+    for (int i = 0; i < 16; i++) {
+        slop_u64 now = slop_now_ms();
+        ssize_t n = read(signal_fd, &info, sizeof info);
+
+        if (n == (ssize_t)sizeof info) {
+            if (info.ssi_signo == SIGINT)
+                cad_after = slop_now_ms() + CAD_QUIET_MS;
+            continue;
+        }
+        if (n < 0 && errno == EAGAIN && now >= cad_after) {
+            cad_after = 0;
+            if (getpid() == 1 && slop_reboot(CAD_ON) != 0)
+                slop_log("slopinit: cannot arm emergency Ctrl-Alt-Del: errno %d\n", errno);
+        }
+        return;
+    }
+}
+
+static void unmount_and_sync(void)
 {
     /* PID 1 keeps its console descriptors open on /dev/console for the final
      * log lines, which holds devtmpfs busy; detach /dev instead of failing
@@ -216,15 +241,6 @@ static void shutdown_system(int command)
     };
     size_t i;
 
-    shutting_down = 1;
-    /* The interactive services end now, and people wait for the last line before they switch off. */
-    slop_log_console(1);
-    slop_log("slopinit: %s: stopping services\n",
-             command == 2 ? "reboot" : "poweroff");
-    /* Send the request and the reason while the journal is still running. */
-    logfwd_flush();
-    supervise_stop_all(&table, order, order_count);
-    control_close();
     for (i = 0; i < sizeof mount_points / sizeof mount_points[0]; i++) {
         if (umount2(mount_points[i].path, mount_points[i].flags) != 0 &&
             errno != EINVAL && errno != ENOENT)
@@ -232,12 +248,70 @@ static void shutdown_system(int command)
                      mount_points[i].path, errno);
     }
     sync();
+}
+
+/* A quick stop can finish while Delete is still repeating. Start the
+ * filesystem work immediately, keeping PID 1 free to read repeats even
+ * if the disk stalls. The child shares our mount namespace. */
+static void finish_filesystems(void)
+{
+    shutdown_signals();
+    if (cad_after == 0 || signal_fd < 0) {
+        unmount_and_sync();
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        unmount_and_sync();
+        _exit(0);
+    }
+    if (pid < 0) {
+        slop_log("slopinit: fork for sync failed: errno %d\n", errno);
+        unmount_and_sync();
+        return;
+    }
+    for (;;) {
+        int status;
+        pid_t done = waitpid(pid, &status, cad_after ? WNOHANG : 0);
+
+        if (done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+            return;
+        if (done < 0 && errno == EINTR)
+            continue;
+        if (done != 0) {
+            slop_log("slopinit: sync child failed; retrying in PID 1\n");
+            unmount_and_sync();
+            return;
+        }
+        struct pollfd signals = { .fd = signal_fd, .events = POLLIN };
+        slop_u64 now = slop_now_ms();
+        int timeout = cad_after > now ? (int)(cad_after - now) : 0;
+        if (poll(&signals, 1, timeout) < 0 && errno != EINTR)
+            slop_log("slopinit: poll during sync failed: errno %d\n", errno);
+        shutdown_signals();
+    }
+}
+
+static void shutdown_system(int command)
+{
+    shutting_down = 1;
+    cad_after = slop_now_ms() + CAD_QUIET_MS;
+    /* The interactive services end now, and people wait for the last line before they switch off. */
+    slop_log_console(1);
+    slop_log("slopinit: %s: stopping services\n",
+             command == 2 ? "reboot" : "poweroff");
+    /* Send the request and the reason while the journal is still running. */
+    logfwd_flush();
+    supervise_stop_all(&table, order, order_count, shutdown_signals);
+    control_close();
+    finish_filesystems();
     slop_log("slopinit: %s\n", command == 2 ? "rebooting" : "powering off");
     (void)slop_reboot(command == 2 ? SLOP_REBOOT_RESTART : SLOP_REBOOT_POWER_OFF);
     slop_log("slopinit: reboot(2) failed: errno %d\n", errno);
     for (;;) {
         struct timespec ts = { 1, 0 };
 
+        shutdown_signals();
         (void)nanosleep(&ts, NULL);
     }
 }

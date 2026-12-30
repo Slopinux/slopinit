@@ -6,8 +6,10 @@ the journal, and shuts the system down. slopinit is written from scratch in C an
 kernel.
 
 Press Ctrl-Alt-Del once to stop services, sync the filesystems and restart.
-If that restart hangs, pressing Ctrl-Alt-Del again during shutdown asks
-the kernel to restart immediately. **Unsaved writes can be lost.**
+If shutdown hangs, release the keys, wait at least half a second and
+press Ctrl-Alt-Del to force a restart. This also works during a shutdown
+started by `slopctl reboot` or `slopctl poweroff`. **A forced restart
+can lose pending writes.**
 
 A service is described in a file in `/etc/slop/services/available/`; `slopctl` starts and stops
 services. [slopinit/include/slopinit.h](slopinit/include/slopinit.h) is the protocol for that, and the one with

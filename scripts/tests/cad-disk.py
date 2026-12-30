@@ -10,6 +10,9 @@ import sys
 import tempfile
 import time
 
+SLOW_STOP = ("second", "reboot", "poweroff")
+USB = ("second", "held")
+
 
 def check_cleanup(log):
     rescue = log.split(b"\ncad-ready\r\n", 1)[1].split(b"slopinit: SIGINT: reboot", 1)[0]
@@ -35,20 +38,41 @@ def boot(args, mode):
                 log.extend(data)
 
         try:
-            if mode == "second":
-                expect(b"[test] slow-ready")
+            if mode in SLOW_STOP or mode == "held":
+                if mode in USB:
+                    expect(b"[test] slow-ready")
+                else:
+                    expect(f"slopinit: control command '{mode.upper()}'".encode())
                 with socket.socket(socket.AF_UNIX) as monitor:
                     monitor.connect("monitor")
-                    monitor.sendall(b"sendkey ctrl-alt-delete 1000\n")
-                    expect(b"slopinit: SIGINT: reboot", 15)
+                    if mode in USB:
+                        # Linux repeats USB Delete while held. QEMU's PS/2
+                        # sendkey alone produces only a single press.
+                        monitor.sendall(b"sendkey ctrl-alt-delete 2000\n")
+                        expect(b"slopinit: SIGINT: reboot", 15)
+                    command = b"poweroff" if mode == "poweroff" else b"reboot"
+                    expect(b"slopinit: " + command + b": stopping services", 15)
                     expect(b"[test] slow-stopping", 15)
-                    # A held first press must not count as a second one.
-                    try:
-                        vm.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    else:
-                        raise RuntimeError("a single held key forced a restart")
+                    if mode == "held":
+                        # The service saves its state one second into the
+                        # hold. Keep sync busy across the remaining repeats.
+                        monitor.sendall(b"block_set_io_throttle data 0 0 1024 0 0 0\n")
+                    if mode in USB:
+                        expect(b"[test] held-setting:0", 10)
+                    if mode == "held":
+                        expect(b"[test] state-written", 10)
+                        expect(b"slopinit: logger stopped", 10)
+                        try:
+                            vm.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        else:
+                            raise RuntimeError("restart before releasing the disk throttle")
+                        monitor.sendall(b"block_set_io_throttle data 0 0 0 0 0 0\n")
+                        expect(b"slopinit: rebooting", 15)
+                        check_restart(vm, log)
+                        return
+                    expect(b"[test] emergency-setting:1", 10)
                     monitor.sendall(b"sendkey ctrl-alt-delete\n")
                     check_restart(vm, log, timeout=10)
                     if b"slopinit: rebooting" in log or b"sending SIGKILL" in log:
@@ -103,13 +127,26 @@ def main():
         tree = Path(temp, "tree")
         tree.mkdir()
         shutil.copy(Path(build, "bin/slopinit"), tree / "init")
-        if mode == "second":
+        if mode in SLOW_STOP or mode == "held":
             units = tree / "etc/slop/services/available"
             units.mkdir(parents=True)
             (units / "test.conf").write_text("exec = /bin/slopsh\narg = /test\n"
                                              "after = logger\nstop_timeout = 60\n")
-            (tree / "test").write_text("trap 'echo slow-stopping; sleep 60' TERM\n"
-                                       "echo slow-ready\nsleep 300\n")
+            setting = "$(cat /proc/sys/kernel/ctrl-alt-del)"
+            stop = "echo slow-stopping; "
+            if mode in USB:
+                start = "until grep -q 'USB Keyboard' /proc/bus/input/devices; do sleep 1; done\n"
+                if mode == "held":
+                    start += "mkdir /mnt && mount -t ext4 /dev/vda /mnt || exit 1\n"
+                start += "echo slow-ready"
+                stop += f"sleep 1; echo held-setting:{setting}; "
+            else:
+                start = f"slopctl {mode}"
+            if mode == "held":
+                stop += "echo saved >/mnt/data && echo state-written; "
+            else:
+                stop += f"sleep 2; echo emergency-setting:{setting}; sleep 60; "
+            (tree / "test").write_text(f"trap '{stop}exit 0' TERM\n{start}\nsleep 300\n")
         elif mode == "frozen":
             (tree / "bin").mkdir()
             shutil.copy(Path(build, "bin/slopinit-control-test"), tree / "bin")
@@ -127,20 +164,27 @@ def main():
         os.chdir(temp)
         args = ["qemu-system-x86_64", "-accel", accel, "-m", "256M", "-display", "none",
                 "-serial", "stdio", "-monitor", "unix:monitor,server=on,wait=off", "-nic", "none",
-                "-no-reboot", "-kernel", kernel, "-initrd", "image", "-append"]
-        if mode == "second":
+                "-no-reboot", "-kernel", kernel, "-initrd", "image"]
+        if mode in USB:
+            args += ["-device", "qemu-xhci", "-device", "usb-kbd"]
+        args.append("-append")
+        if mode in SLOW_STOP:
             boot(args + ["console=ttyS0 panic=1"], mode)
-            print("cad-second: PASS (one held key, then a second press during stop)")
+            print(f"cad-{mode}: PASS (emergency restart during stop)")
             return
         if mode == "frozen":
             boot(args + ["console=ttyS0 console=tty1 panic=1"], mode)
             print("cad-frozen: PASS (Ctrl-S, control reply, SIGTERM and keyboard restart)")
             return
         subprocess.run(["mke2fs", "-q", "-t", "ext4", "disk", "32M"], check=True)
-        args += ["console=ttyS0 panic=1 slop.rescue", "-drive", "file=disk,format=raw,if=virtio"]
-        boot(args, "save")
-        boot(args, "read")
-        print("cad-disk: PASS (keyboard restart in rescue, saved data survived)")
+        disk = ["-drive", "file=disk,format=raw,if=virtio,id=data"]
+        rescue = args + ["console=ttyS0 panic=1 slop.rescue"] + disk
+        if mode == "held":
+            boot(args + ["console=ttyS0 panic=1"] + disk, mode)
+        else:
+            boot(rescue, "save")
+        boot(rescue, "read")
+        print(f"cad-{mode}: PASS (keyboard restart, saved data survived)")
 
 
 if __name__ == "__main__":

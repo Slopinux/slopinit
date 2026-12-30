@@ -66,10 +66,16 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   block, sends 32 lines through PID 1 and requires a STATUS reply.
   Ctrl-Alt-Del must then deliver SIGTERM to the service with output still
   stopped and restart the kernel, without a Ctrl-Q.
-- `run-test-cad-second` holds the first Ctrl-Alt-Del for one second.
-  A service with a 60-second stop timeout must report receipt of SIGTERM
-  and the VM must stay up for two more seconds. A separate second press
-  must restart the kernel within ten seconds, before the service timeout.
+- `run-test-cad-second` and `run-test-cad-held` use QEMU's USB keyboard
+  so Linux repeats Delete during a two-second hold. The SIGTERM handler
+  checks that immediate restart is disabled one second into the hold.
+  `second` waits for it to become enabled after release, then a separate
+  press must restart the kernel within ten seconds during a 60-second stop.
+  `held` writes a file from the handler. Limit disk writes to 1 KiB/s
+  through the remaining repeats, then lift the limit, require the normal
+  reboot message and read the file on the next boot.
+- `run-test-cad-reboot` and `run-test-cad-poweroff` start shutdown via
+  `slopctl` and require a keyboard restart during the same long stop.
 - `run-test-cad` checks the kernel setting and a SIGINT reboot. While PID 1
   waits for a oneshot, that unit queues START for another oneshot with no
   start timeout and sends SIGINT. Starting the queued unit fails the test.

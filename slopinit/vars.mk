@@ -4,7 +4,7 @@ SLOPINIT_OBJS := $(OBJ)/slopinit/main.o $(OBJ)/slopinit/util.o \
                  $(OBJ)/slopinit/service.o $(OBJ)/slopinit/supervise.o \
                  $(OBJ)/slopinit/logfwd.o $(OBJ)/slopinit/control.o \
                  $(OBJ)/slopinit/reload.o $(OBJ)/slopinit/rescue.o \
-                 $(OBJ)/slopinit/power.o
+                 $(OBJ)/slopinit/power.o $(OBJ)/slopinit/cad.o
 SLOPINIT       := $(BIN)/slopinit
 SLOPINIT_AUDIT := $(BUILD)/.audit-slopinit
 SLOPINIT_TEST  := $(BIN)/slopinit-test

@@ -9,9 +9,10 @@ int rescue_requested(void);
 /*
  * Run a root slopsh on the console's tty and wait for it, reaping every child while it
  * runs. On SIGINT or shell exit, stop every remaining process (SIGTERM, then
- * SIGKILL, bounded in time) and return; the caller continues the boot (D-077).
+ * SIGKILL, bounded in time) and return. During cleanup let PID 1 service
+ * any shutdown request, including a separate emergency key press.
  */
-void rescue_run(void);
+void rescue_run(void (*cleanup_tick)(void));
 
 /*
  * If no login service works (service_login_lost), start one on each console of the kernel: `login root`,

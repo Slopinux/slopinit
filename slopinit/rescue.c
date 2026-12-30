@@ -132,15 +132,17 @@ fail:
  * (0). Nothing else runs yet, so every process left is a child of PID 1: the shell's
  * orphans are reparented to it, and their own children when they die.
  */
-static int reap_all(long wait_ms, unsigned long *reaped)
+static int reap_all(long wait_ms, unsigned long *reaped, void (*tick)(void))
 {
     long waited = 0;
 
     for (;;) {
         int status;
-        pid_t done = waitpid(-1, &status, WNOHANG);
+        pid_t done;
         struct timespec pause;
 
+        tick();
+        done = waitpid(-1, &status, WNOHANG);
         if (done > 0) {
             (*reaped)++;
             continue;
@@ -168,11 +170,11 @@ static int reap_all(long wait_ms, unsigned long *reaped)
  * (D-077). kill(-1, ...) from PID 1 reaches every process but PID 1 itself; kernel
  * threads ignore it. Bounded by RESCUE_TERM_WAIT_MS + RESCUE_KILL_WAIT_MS.
  */
-static void stop_leftovers(void)
+static void stop_leftovers(void (*tick)(void))
 {
     unsigned long reaped = 0;
 
-    if (reap_all(0, &reaped))
+    if (reap_all(0, &reaped, tick))
         return;
     slop_log("slopinit: rescue: stopping the processes the rescue shell left running\n");
     if (kill(-1, SIGTERM) != 0 && errno != ESRCH)
@@ -180,19 +182,19 @@ static void stop_leftovers(void)
     /* A stopped process acts on SIGTERM only once it is continued. */
     if (kill(-1, SIGCONT) != 0 && errno != ESRCH)
         slop_log("slopinit: rescue: SIGCONT to all failed: errno %d\n", errno);
-    if (!reap_all(RESCUE_TERM_WAIT_MS, &reaped)) {
+    if (!reap_all(RESCUE_TERM_WAIT_MS, &reaped, tick)) {
         slop_log("slopinit: rescue: processes still running %ld ms after SIGTERM; "
                  "sending SIGKILL\n", RESCUE_TERM_WAIT_MS);
         if (kill(-1, SIGKILL) != 0 && errno != ESRCH)
             slop_log("slopinit: rescue: SIGKILL to all failed: errno %d\n", errno);
-        if (!reap_all(RESCUE_KILL_WAIT_MS, &reaped))
+        if (!reap_all(RESCUE_KILL_WAIT_MS, &reaped, tick))
             slop_log("slopinit: rescue: processes still running %ld ms after SIGKILL; "
                      "continuing the boot\n", RESCUE_KILL_WAIT_MS);
     }
     slop_log("slopinit: rescue: %lu leftover process(es) ended\n", reaped);
 }
 
-void rescue_run(void)
+void rescue_run(void (*cleanup_tick)(void))
 {
     pid_t pid;
     int status = 0;
@@ -223,11 +225,11 @@ void rescue_run(void)
             slop_log("slopinit: rescue shell: waitpid failed: errno %d\n", errno);
             return;
         }
-        /* Leave SIGINT, or SIGTERM of the power button, queued for main's signalfd
-         * and use the same bounded cleanup for the shell itself as for its background jobs. */
+        /* Cleanup services signalfd, with SIGINT or the SIGTERM of the power button,
+         * even while the shell is still alive. */
         if (power_button() ||
             (sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 1)) {
-            stop_leftovers();
+            stop_leftovers(cleanup_tick);
             return;
         }
         if (done == 0) {
@@ -242,7 +244,7 @@ void rescue_run(void)
     else
         slop_log("slopinit: rescue shell ended by signal %d; continuing the boot\n",
                  WIFSIGNALED(status) ? WTERMSIG(status) : 0);
-    stop_leftovers();
+    stop_leftovers(cleanup_tick);
 }
 
 static void add_login(struct service_table *table, const char *tty)

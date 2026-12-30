@@ -37,12 +37,12 @@ $(eval $(call PID1_TEST,run-test-cad,tests/slopinit/cad.sl,slopinit,slopinit: re
 run-test-cad: export UNEXPECTED_PATTERN := slopinit: started stall
 $(eval $(call PID1_TEST,run-test-queued-reboot,tests/slopinit/queued-reboot.sl,slopinit,[queue-reboot] queued REBOOT and START,reboot))
 run-test-queued-reboot: export UNEXPECTED_PATTERN := slopinit: started stall
-CAD_TESTS := $(addprefix run-test-cad-,second held reboot poweroff)
+CAD_TESTS := $(addprefix run-test-cad-,second held slow reboot poweroff sync quiet rescue boot pair deps)
 QEMU_SUITES += run-test-cad-frozen $(CAD_TESTS)
 .PHONY: run-test-cad-frozen $(CAD_TESTS)
 run-test-cad-frozen: $(BUILD)/.audit-slopinit $(SLOPINIT_CONTROL_TEST_AUDIT)
 	@$(PYTHON) scripts/tests/cad-disk.py "$(BUILD)" "$(KERNEL)" frozen
-$(CAD_TESTS): run-test-cad-%: $(BUILD)/.audit-slopinit
+$(CAD_TESTS): run-test-cad-%: $(BUILD)/.audit-slopinit $(SLOPINIT_CONTROL_TEST_AUDIT)
 	@$(PYTHON) scripts/tests/cad-disk.py "$(BUILD)" "$(KERNEL)" $*
 QEMU_SUITES += run-test-cad-disk
 .PHONY: run-test-cad-disk

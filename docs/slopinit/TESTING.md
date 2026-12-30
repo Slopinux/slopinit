@@ -71,9 +71,23 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   checks that immediate restart is disabled one second into the hold.
   `second` waits for it to become enabled after release, then a separate
   press must restart the kernel within ten seconds during a 60-second stop.
-  `held` writes a file from the handler. Limit disk writes to 1 KiB/s
-  through the remaining repeats, then lift the limit, require the normal
-  reboot message and read the file on the next boot.
+  `held` sets a 750 ms first repeat delay with KDKBDREP and writes a file
+  from the handler. `run-test-cad-slow` uses that delay with an immediate
+  save, so sync starts before the first repeat. Both limit writes to
+  1 KiB/s, then lift the limit, require the normal reboot message and
+  read the file on the next boot.
+- `run-test-cad-sync` keeps the disk throttled after the logger stops.
+  A new press must restart the kernel within ten seconds without the
+  final message that PID 1 prints after sync.
+- `run-test-cad-quiet` sends another SIGINT during a stop and samples the
+  kernel setting in the guest: off after 410 ms and on after 710 ms.
+  `run-test-cad-rescue` requires an emergency restart before SIGKILL
+  while a rescue job ignores SIGTERM.
+- `run-test-cad-boot` interrupts a boot oneshot and rejects the start of
+  the next unit. `run-test-cad-pair` queues SIGTERM and SIGINT from the
+  oneshot and requires poweroff. `run-test-cad-deps` makes a provider
+  fail during an unrelated stop. Its dependent must receive SIGTERM
+  before that stop finishes.
 - `run-test-cad-reboot` and `run-test-cad-poweroff` start shutdown via
   `slopctl` and require a keyboard restart during the same long stop.
 - `run-test-cad` checks the kernel setting and a SIGINT reboot. While PID 1

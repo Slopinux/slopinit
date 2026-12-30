@@ -12,7 +12,7 @@ import time
 
 SLOW_STOP = ("second", "reboot", "poweroff", "quiet")
 USB_DISK = ("held", "slow", "sync")
-USB = ("second", *USB_DISK)
+USB = ("second", "unsaved", *USB_DISK)
 UNITS = ("boot", "pair", "deps")
 
 
@@ -110,7 +110,8 @@ def boot(args, mode):
                         expect(b"[test] state-written", 10)
                         expect(b"slopinit: logger stopped", 10)
                         try:
-                            vm.wait(timeout=2)
+                            # The first sync of the shutdown holds the emergency restart back for 3 s.
+                            vm.wait(timeout=4 if mode == "sync" else 2)
                         except subprocess.TimeoutExpired:
                             pass
                         else:
@@ -127,6 +128,7 @@ def boot(args, mode):
                         expect(b"[test] quiet-interval-ok", 10)
                     else:
                         expect(b"[test] emergency-setting:1", 10)
+                        expect(b"slopinit: Ctrl-Alt-Del now restarts at once", 10)
                     monitor.sendall(b"sendkey ctrl-alt-delete\n")
                     check_emergency(vm, log)
                 return
@@ -214,7 +216,7 @@ def main():
         tree = Path(temp, "tree")
         tree.mkdir()
         shutil.copy(Path(build, "bin/slopinit"), tree / "init")
-        if mode in ("frozen", "held", "slow", "quiet", "pair"):
+        if mode in ("frozen", "held", "slow", "sync", "quiet", "pair"):
             (tree / "bin").mkdir()
             shutil.copy(Path(build, "bin/slopinit-control-test"), tree / "bin")
         if mode in UNITS:
@@ -233,8 +235,13 @@ def main():
             stop = "echo slow-stopping; "
             if mode in USB:
                 start = "until grep -q 'USB Keyboard' /proc/bus/input/devices; do sleep 1; done\n"
-                if mode in USB_DISK:
+                if mode in USB_DISK or mode == "unsaved":
                     start += "mkdir /mnt && mount -t ext4 /dev/vda /mnt || exit 1\n"
+                if mode in USB_DISK:
+                    # The first sync of the shutdown must find nothing: at 1 KiB/s it would hold the handler up.
+                    start += "/bin/slopinit-control-test sync || exit 1\n"
+                if mode == "unsaved":
+                    start += "echo saved >/mnt/data || exit 1\n"
                 if mode in ("slow", "held"):
                     start += "/bin/slopinit-control-test slow-repeat || exit 1\n"
                 start += "echo slow-ready"
@@ -283,10 +290,12 @@ def main():
             boot(args + ["console=ttyS0 console=tty1 panic=1"], mode)
             print("cad-frozen: PASS (Ctrl-S, control reply, SIGTERM and keyboard restart)")
             return
-        subprocess.run(["mke2fs", "-q", "-t", "ext4", "disk", "32M"], check=True)
+        # Without lazy_itable_init=0 the kernel goes on writing the inode tables after the mount.
+        subprocess.run(["mke2fs", "-q", "-t", "ext4", "-E", "lazy_itable_init=0,lazy_journal_init=0", "disk", "32M"],
+                       check=True)
         disk = ["-drive", "file=disk,format=raw,if=virtio,id=data"]
         rescue = args + ["console=ttyS0 panic=1 slop.rescue"] + disk
-        if mode in USB_DISK:
+        if mode in USB_DISK or mode == "unsaved":
             boot(args + ["console=ttyS0 panic=1"] + disk, mode)
             if mode == "sync":
                 print("cad-sync: PASS (emergency restart during throttled sync)")

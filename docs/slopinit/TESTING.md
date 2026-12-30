@@ -76,6 +76,8 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   save, so sync starts before the first repeat. Both limit writes to
   1 KiB/s, then lift the limit, require the normal reboot message and
   read the file on the next boot.
+- `run-test-cad-unsaved` writes a file to a disk and starts the shutdown at once. As soon as PID 1 says that
+  Ctrl-Alt-Del restarts at once, a second press does so during a 60-second stop. The next boot must read the file.
 - `run-test-cad-sync` keeps the disk throttled after the logger stops.
   A new press must restart the kernel within ten seconds without the
   final message that PID 1 prints after sync.

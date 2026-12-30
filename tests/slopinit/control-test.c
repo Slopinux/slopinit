@@ -214,6 +214,10 @@ int main(int argc, char **argv)
 
     if (argc == 2 && strcmp(argv[1], "slow-repeat") == 0)
         return slow_repeat();
+    if (argc == 2 && strcmp(argv[1], "sync") == 0) {
+        sync();
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "quiet") == 0)
         return quiet_interval();
     if (argc == 2 && strcmp(argv[1], "pair") == 0) {

@@ -38,6 +38,8 @@
 #define CAD_OFF 0U
 #define CAD_ON 0x89abcdefU
 #define CAD_QUIET_MS 500U
+/* How long the immediate restart waits for the first sync of the shutdown. A disk can hang. */
+#define EARLY_SYNC_MS 3000U
 
 static struct service_table table;
 static int order[SLOP_MAX_SERVICES];
@@ -45,6 +47,8 @@ static int order_count;
 static int signal_fd = -1;
 static int shutting_down;
 static slop_u64 cad_after;
+static pid_t early_sync;
+static slop_u64 early_sync_until;
 static int shutdown_request;
 
 static void ensure_dir(const char *path, mode_t mode)
@@ -216,6 +220,24 @@ static void begin_shutdown(void)
     shutting_down = 1;
     cad_after = slop_now_ms() + CAD_QUIET_MS;
     cad_watch_keys();
+    /* People press Ctrl-Alt-Del again when a service needs long to stop. What was written before the first
+     * press must be on the disk by then (slopinit-012). A child does it, because sync() can take long. */
+    early_sync_until = slop_now_ms() + EARLY_SYNC_MS;
+    early_sync = fork();
+    if (early_sync == 0) {
+        sync();
+        _exit(0);
+    }
+    if (early_sync < 0)
+        slop_log("slopinit: fork for the first sync failed: errno %d\n", errno);
+}
+
+static int early_sync_running(slop_u64 now)
+{
+    /* The waits for services reap it too, and then this fails with ECHILD. */
+    if (early_sync > 0 && waitpid(early_sync, NULL, WNOHANG) != 0)
+        early_sync = 0;
+    return early_sync > 0 && now < early_sync_until;
 }
 
 /* Linux sends SIGINT for each keyboard repeat, with no release event.
@@ -239,7 +261,7 @@ static void shutdown_signals(void)
             continue;
         }
         if (n < 0 && errno == EAGAIN && now >= cad_after) {
-            if (!cad_keys_released()) {
+            if (early_sync_running(now) || !cad_keys_released()) {
                 cad_after = now + 50;
                 return;
             }
@@ -249,6 +271,8 @@ static void shutdown_signals(void)
             cad_after = 0;
             if (getpid() == 1 && slop_reboot(CAD_ON) != 0)
                 slop_log("slopinit: cannot arm emergency Ctrl-Alt-Del: errno %d\n", errno);
+            else
+                slop_log("slopinit: Ctrl-Alt-Del now restarts at once, without waiting for the services\n");
         }
         return;
     }

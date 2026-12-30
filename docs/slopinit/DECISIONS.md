@@ -226,6 +226,19 @@ shutdown, suppress restarts but keep D-052 failure propagation for units
 that exit before their own stop request. Nested stops continue to service
 the keyboard and never restart a stop already in progress.
 
+## slopinit-012 — The shutdown begins with a sync, and the emergency restart waits for it (2026-12-31)
+
+When a service needs long to stop, people press Ctrl-Alt-Del again. That restart is immediate on purpose
+(slopinit-010), but nothing had been written to the disk by then: in the second test of the ISOs, files of the last
+seconds were there afterwards, but empty.
+
+A child of PID 1 calls `sync()` as soon as a shutdown begins. PID 1 does not wait for it and stops the services
+as before. The immediate restart is enabled only when that child has ended, or after 3 seconds: a disk that hangs must
+not take the emergency restart away. When it is enabled, PID 1 says so on the console.
+
+What services write while they stop is still lost if somebody restarts at once. A sync after each stopped service
+would cover some of it, but can make every shutdown slower.
+
 ## D-052 — Service readiness, reload reconciliation and required-unit failure policy
 
 - **Date:** 2026-12-05 · **Status:** implemented (Stage 6 #8).
@@ -475,7 +488,8 @@ the keyboard and never restart a stop already in progress.
   disabled in the meantime does not. `slopctl start`
   returns after the same 30 s, and the unit is `starting`. This changes D-019 and D-061.
 - **The rescue login:** if no enabled interactive service works and the service files are to blame, slopinit starts
-  `/bin/login root` on each console of the kernel, as a service `rescue-login-TTY`. A login service does not work if it is
+  `/bin/login root` on each console of the kernel, as a service `rescue-login-TTY`. Each of these consoles
+  shows first what happened and what to repair. A login service does not work if it is
   broken, has failed, or has ended with an error within 2 s eight times in a row. A login service that works again takes its terminal back,
   which ends the rescue login there. A system without any interactive service and without errors gets none.
 - **Why it asks for a password:** the shell of `slop.rescue` (D-077) asks for none, because whoever can change

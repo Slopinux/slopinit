@@ -272,13 +272,27 @@ static void add_login(struct service_table *table, const char *tty)
     service_build_argv(svc);
 }
 
+static void tell(const char *tty, const char *text)
+{
+    char path[64];
+    int fd;
+
+    (void)snprintf(path, sizeof path, "/dev/%s", tty);
+    fd = open(path, O_WRONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    (void)slop_write_all(fd, text, strlen(text)); /* a terminal that takes nothing now goes without it */
+    (void)close(fd);
+}
+
 /* One for each console of the kernel, such as "tty0 ttyS0", because nobody can know which of them the person
- * in front of the computer uses. */
-static void add_logins(struct service_table *table)
+ * in front of the computer uses. The last one is /dev/console and has the text already. */
+static void add_logins(struct service_table *table, const char *text)
 {
     char active[128];
     char *save = NULL;
     char *tty;
+    char *next;
     ssize_t n = -1;
     int fd = open("/sys/class/tty/console/active", O_RDONLY | O_CLOEXEC);
 
@@ -290,17 +304,23 @@ static void add_logins(struct service_table *table)
     tty = strtok_r(active, " \n", &save);
     if (tty == NULL)
         add_login(table, "");
-    for (; tty != NULL; tty = strtok_r(NULL, " \n", &save)) {
+    for (; tty != NULL; tty = next) {
+        next = strtok_r(NULL, " \n", &save);
         /* tty0 is the screen that is shown, but Linux never makes it a controlling terminal. */
         if (strcmp(tty, "tty0") == 0)
-            add_login(table, "tty1");
-        else if (slop_valid_name(tty))
-            add_login(table, tty);
+            tty = "tty1";
+        if (!slop_valid_name(tty))
+            continue;
+        if (next != NULL)
+            tell(tty, text);
+        add_login(table, tty);
     }
 }
 
 void rescue_login_check(struct service_table *table, int *order, int *order_count)
 {
+    static const char text[] = "slopinit: no login service works; log in as root here, repair the files in "
+                               "/etc/slop/services and type 'slopctl reload'\n";
     static int started;
     int lost = service_login_lost(table);
     int i;
@@ -328,9 +348,8 @@ void rescue_login_check(struct service_table *table, int *order, int *order_coun
         slop_log("slopinit: no login service works, and there is no " RESCUE_LOGIN "\n");
         return;
     }
-    slop_log("slopinit: no login service works; log in as root here, repair the files in "
-             "/etc/slop/services and type 'slopctl reload'\n");
-    add_logins(table);
+    slop_log("%s", text);
+    add_logins(table, text);
     table->quiet = 1;
     i = service_order(table, order, SLOP_MAX_SERVICES);
     *order_count = i < 0 ? 0 : i;

@@ -23,13 +23,13 @@ Only verified facts, current state only: replace outdated text, do not add a log
   before a keyboard reboot. The console copy has a shared 500 ms wait
   budget. Journal forwarding continues independently. The frozen-console
   test passed 40 KVM boots with four concurrent guests.
-  During any shutdown, 500 ms without SIGINT enables an emergency
-  keyboard restart, which can lose pending writes. In KVM a saved ext4
-  file survived USB holds of 100, 300, 1000, 2000 and 3000 ms with disk
-  writes throttled to 1 KiB/s during sync. A separate press restarted
-  during a 60-second stop. After `slopctl reboot` and `slopctl poweroff`
-  a press also restarted the guest during a long stop and after the
-  logger stopped with disk writes still throttled.
+  Emergency restart requires 500 ms without SIGINT and evdev confirmation
+  that Delete and keypad Delete are up. A forced restart can lose pending
+  writes. On KVM and TCG, ext4 data survived a two-second USB hold with
+  a 750 ms first repeat delay and writes limited to 1 KiB/s. A separate
+  press restarted during rescue cleanup, a long stop and throttled sync.
+  Both accelerators verified poweroff priority for pending SIGTERM and
+  SIGINT, interrupted boot and failure propagation during shutdown.
 
 - **State:** SYSTEM-TESTED
 - **Implemented:** PID 1 mounts `/proc` `/sys` `/dev` `/run` `/tmp`, opens `/dev/console` for fds 0–2, sets `PATH`/`HOME`/`USER`/`SHELL`/`TERM`/`PWD`, blocks signals and reads them through `signalfd`, reaps children and orphans, with the word `slop.rescue` on the kernel command line runs a root slopsh on the console before any unit or account file is read and ends whatever it left running when it exits (D-077), names the `FILE:LINE` of a damaged account database when a unit's user or group cannot be resolved (D-077), loads units through sloplibc's shared parser from available/ and enabled/ symlinks (D-049), orders `after`/`requires`, starts `simple`/`oneshot`/`notify` units, restarts per policy with backoff, enforces `start_timeout` (oneshot default 30 s, 0 disables) and `ready_timeout` (notify default 30 s, 1–3600 s; a missed deadline is final, D-052, D-061), abandons a start wait when SIGTERM/SIGINT is pending (D-061), drains every service while waiting, stops process groups with SIGTERM then SIGKILL after `stop_timeout`, forwards stdout/stderr to sloplogd through a non-blocking queue (16 KiB per service, 64 KiB total; flush before dropping and name affected services in the loss note) (non-root units carry their resolved uid/gid, D-171), serves `/run/slop/control.sock` (`slopctl list/status/start/stop/restart/enable/disable/poweroff/reboot/reload/--now`), hands `console = interactive` units the selected tty as stdin/stdout/stderr and controlling terminal (the active console, or an explicit `tty = ttyN|ttySN`, D-025/D-124), resolves per-unit `user`/`group` names through `getpwnam`/`getgrnam` at load, sets the child's `HOME`/`USER`/`LOGNAME`/`SHELL` from the passwd entry and drops identity with `setgroups` from the load-time sorted supplementary group snapshot, `setgid`, `setuid` before `exec` (Stage 6 #4, D-050/D-052), compares the unit `user`/`group`, resolved uid/gid/home/shell and group snapshot in reload definitions (keeping a running valid snapshot when a fresh non-E2BIG lookup fails), stops a running dependent when its required unit fails after boot (D-052), and powers off/reboots on command or SIGTERM/SIGINT; at shutdown stops services, unmounts `/run`, `/sys`, `/proc` and `/tmp` normally, detaches `/dev` lazily with `MNT_DETACH` while PID 1 keeps the console descriptors (D-172)

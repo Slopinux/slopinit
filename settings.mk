@@ -33,5 +33,6 @@ $(1): $(2) $(BUILD)/.audit-$(3) $(SLOPINIT_CONTROL_TEST_AUDIT)
 endef
 
 $(eval $(call PID1_TEST,run-test-reboot,tests/slopinit/reboot.sl,slopinit,[test] reboot.sl: the kept REBOOT,reboot))
+$(eval $(call PID1_TEST,run-test-cad,tests/slopinit/cad.sl,slopinit,slopinit: rebooting,reboot))
 # A trap of the UBSan build ends PID 1, and the kernel panics.
 $(eval $(call PID1_TEST,run-test-ubsan,tests/slopinit/boot.sl,slopinit-ubsan,[result] boot-test: PASS,poweroff))

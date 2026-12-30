@@ -9,6 +9,8 @@ fail() {
     exit 1
 }
 
+[ "$(cat /proc/sys/kernel/ctrl-alt-del)" = 0 ] || fail "Ctrl-Alt-Del bypasses PID 1"
+
 # Wait until the file has the lines.
 has() {
     tries=0

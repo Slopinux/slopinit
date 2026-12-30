@@ -142,8 +142,14 @@ static void setup_signals(void)
         return;
     }
     signal_fd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (signal_fd < 0)
+    if (signal_fd < 0) {
         slop_log("slopinit: signalfd failed: errno %d\n", errno);
+        return;
+    }
+    /* Linux reboot(2), LINUX_REBOOT_CMD_CAD_OFF: send SIGINT to PID 1
+     * instead of restarting before services stop and filesystems sync. */
+    if (getpid() == 1 && slop_reboot(0) != 0)
+        slop_log("slopinit: cannot disable immediate Ctrl-Alt-Del: errno %d\n", errno);
 }
 
 static void handle_signals(int *shutdown_request)

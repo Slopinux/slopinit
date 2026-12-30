@@ -191,6 +191,13 @@ would block. Keep forwarding to the journal and attempt a non-blocking
 flush before stopping the logger. Interactive services and rescue still
 open their own blocking tty descriptors.
 
+After PID 1 receives a kernel SIGINT (sender PID 0), arm the kernel's
+immediate restart for a second Ctrl-Alt-Del. This lets the operator
+interrupt a stalled stop or sync even when PID 1 cannot read signals.
+This emergency action risks losing pending writes. A userspace SIGINT,
+`slopctl reboot` or a poweroff request does not arm it, so a first key
+press in those cases cannot bypass sync.
+
 ## D-052 — Service readiness, reload reconciliation and required-unit failure policy
 
 - **Date:** 2026-12-05 · **Status:** implemented (Stage 6 #8).

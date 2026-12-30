@@ -1,4 +1,4 @@
-"""Exercise Ctrl-Alt-Del in rescue with a data disk and on a stopped console."""
+"""Exercise Ctrl-Alt-Del in rescue, on a stopped console and during shutdown."""
 import os
 from pathlib import Path
 import re
@@ -35,6 +35,25 @@ def boot(args, mode):
                 log.extend(data)
 
         try:
+            if mode == "second":
+                expect(b"[test] slow-ready")
+                with socket.socket(socket.AF_UNIX) as monitor:
+                    monitor.connect("monitor")
+                    monitor.sendall(b"sendkey ctrl-alt-delete 1000\n")
+                    expect(b"slopinit: SIGINT: reboot", 15)
+                    expect(b"[test] slow-stopping", 15)
+                    # A held first press must not count as a second one.
+                    try:
+                        vm.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    else:
+                        raise RuntimeError("a single held key forced a restart")
+                    monitor.sendall(b"sendkey ctrl-alt-delete\n")
+                    check_restart(vm, log, timeout=10)
+                    if b"slopinit: rebooting" in log or b"sending SIGKILL" in log:
+                        raise RuntimeError("expected restart during the service stop")
+                return
             if mode == "frozen":
                 expect(b"tty-ready")
                 with socket.socket(socket.AF_UNIX) as monitor:
@@ -67,9 +86,9 @@ def boot(args, mode):
             vm.kill()
 
 
-def check_restart(vm, log):
+def check_restart(vm, log, timeout=30):
     # Drain through EOF: with -no-reboot even panic=1 can exit QEMU with 0.
-    tail, _ = vm.communicate(timeout=30)
+    tail, _ = vm.communicate(timeout=timeout)
     log.extend(tail)
     if (vm.returncode != 0 or b"Kernel panic" in log or b"cad-ended" in log or
             b"reboot: Power down" in log or b"reboot: Restarting system" not in log):
@@ -83,15 +102,25 @@ def main():
     with tempfile.TemporaryDirectory(dir=build) as temp:
         tree = Path(temp, "tree")
         tree.mkdir()
-        # Only the foreground child can announce readiness. Keep it waiting
-        # on serial input; the keyboard event goes to QEMU's monitor instead.
-        (tree / "cad-job").write_text("echo cad-ready\nread line\necho cad-ended\n")
         shutil.copy(Path(build, "bin/slopinit"), tree / "init")
-        if mode == "frozen":
+        if mode == "second":
+            units = tree / "etc/slop/services/available"
+            units.mkdir(parents=True)
+            (units / "test.conf").write_text("exec = /bin/slopsh\narg = /test\n"
+                                             "after = logger\nstop_timeout = 60\n")
+            (tree / "test").write_text("trap 'echo slow-stopping; sleep 60' TERM\n"
+                                       "echo slow-ready\nsleep 300\n")
+        elif mode == "frozen":
             (tree / "bin").mkdir()
             shutil.copy(Path(build, "bin/slopinit-control-test"), tree / "bin")
             (tree / "test").write_text("slopctl status test >/dev/null && "
                                        "exec /bin/slopinit-control-test frozen 2>/dev/ttyS0\n")
+        elif mode == "disk":
+            # Only the foreground child can announce readiness. Keep it waiting
+            # on serial input; the keyboard event goes to QEMU's monitor instead.
+            (tree / "cad-job").write_text("echo cad-ready\nread line\necho cad-ended\n")
+        else:
+            raise ValueError(f"unknown Ctrl-Alt-Del test: {mode}")
         overlay = Path(temp, "init.cpio")
         subprocess.run([sys.executable, "sdk/mkcpio.py", tree, overlay], check=True)
         Path(temp, "image").write_bytes(Path("sdk/image/base.cpio").read_bytes() + overlay.read_bytes())
@@ -100,6 +129,10 @@ def main():
         args = ["qemu-system-x86_64", "-accel", accel, "-m", "256M", "-display", "none",
                 "-serial", "stdio", "-monitor", "unix:monitor,server=on,wait=off", "-nic", "none",
                 "-no-reboot", "-kernel", kernel, "-initrd", "image", "-append"]
+        if mode == "second":
+            boot(args + ["console=ttyS0 panic=1"], mode)
+            print("cad-second: PASS (one held key, then a second press during stop)")
+            return
         if mode == "frozen":
             boot(args + ["console=ttyS0 console=tty1 panic=1"], mode)
             print("cad-frozen: PASS (Ctrl-S, control reply, SIGTERM and keyboard restart)")

@@ -32,6 +32,10 @@
 #define SERVICES_AVAILABLE "/etc/slop/services/available"
 #define SERVICES_ENABLED "/etc/slop/services/enabled"
 
+/* Linux reboot(2) commands absent from this SDK's sys/reboot.h. */
+#define CAD_OFF 0U
+#define CAD_ON 0x89abcdefU
+
 static struct service_table table;
 static int order[SLOP_MAX_SERVICES];
 static int order_count;
@@ -148,7 +152,7 @@ static void setup_signals(void)
     }
     /* Linux reboot(2), LINUX_REBOOT_CMD_CAD_OFF: send SIGINT to PID 1
      * instead of restarting before services stop and filesystems sync. */
-    if (getpid() == 1 && slop_reboot(0) != 0)
+    if (getpid() == 1 && slop_reboot(CAD_OFF) != 0)
         slop_log("slopinit: cannot disable immediate Ctrl-Alt-Del: errno %d\n", errno);
 }
 
@@ -175,6 +179,11 @@ static void handle_signals(int *shutdown_request)
             *shutdown_request = 1;
             break;
         case SIGINT:
+            /* Only a kernel-delivered first press arms an emergency
+             * second press. A control command or kill(1) must not turn
+             * the first keyboard request into an unsynced restart. */
+            if (info.ssi_pid == 0 && getpid() == 1 && slop_reboot(CAD_ON) != 0)
+                slop_log("slopinit: cannot arm emergency Ctrl-Alt-Del: errno %d\n", errno);
             slop_log("slopinit: SIGINT: reboot\n");
             *shutdown_request = 2;
             break;

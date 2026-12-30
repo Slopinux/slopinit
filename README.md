@@ -5,6 +5,10 @@ systems, starts the services in the order of their dependencies, restarts them, 
 the journal, and shuts the system down. slopinit is written from scratch in C and needs only the Linux
 kernel.
 
+Press Ctrl-Alt-Del once to stop services, sync the filesystems and restart.
+If that restart hangs, pressing Ctrl-Alt-Del again during shutdown asks
+the kernel to restart immediately. **Unsaved writes can be lost.**
+
 A service is described in a file in `/etc/slop/services/available/`; `slopctl` starts and stops
 services. [slopinit/include/slopinit.h](slopinit/include/slopinit.h) is the protocol for that, and the one with
 which a service says that it is ready. It only grows: other repositories pin the header at a release, and

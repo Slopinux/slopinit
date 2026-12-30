@@ -221,6 +221,7 @@ static void carry_runtime(struct service *dst, const struct service *src)
     dst->pid = src->pid;
     dst->exit_status = src->exit_status;
     memcpy(dst->failure, src->failure, sizeof dst->failure);
+    dst->waiting = src->waiting;
     dst->manual_stop = src->manual_stop;
     dst->stop_failed = src->stop_failed;
     dst->notify_fd = src->notify_fd;

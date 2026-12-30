@@ -53,6 +53,7 @@ class Machine:
             if name.startswith(f"{SERVICES}/available/"):
                 link = root / SERVICES / "enabled" / Path(name).name
                 link.parent.mkdir(exist_ok=True)
+                link.unlink(missing_ok=True)
                 link.symlink_to(f"../available/{link.name}")
         subprocess.run(["chmod", "-R", "755", root], check=True)
         subprocess.run([sys.executable, SDK / "mkcpio.py", root, self.dir / "own.cpio"], check=True)
@@ -176,7 +177,28 @@ def power_button_in_waits():
             check(line.encode() in vm.log, f"no line '{line}' in the rescue shell")
 
 
-CASES = [power_button, power_key, power_button_in_waits]
+def endless_oneshot():
+    """A oneshot that never ends does not hold up the boot for ever, and what needs it waits."""
+    def unit(script, more):
+        return f"exec = /bin/slopsh\narg = -c\narg = {script}\nstop_timeout = 1\n{more}"
+    available = f"{SERVICES}/available"
+    with Machine({
+            f"{available}/a-backup.conf": unit("until [ -e /tmp/end ]; do sleep 1; done",
+                                               "type = oneshot\nstart_timeout = 0\n"),
+            f"{available}/b-needs.conf": unit("echo needs-runs; sleep 600", "requires = a-backup\n"),
+            f"{available}/c-needs.conf": unit("echo chain-runs; sleep 600", "requires = b-needs\n"),
+            f"{available}/test.conf": "exec = /bin/slopsh\narg = /test\nafter = logger a-backup\n",
+            "test": "slopctl list\nsleep 2\n>/tmp/end\nsleep 600\n"}) as vm:
+        at = vm.until("a-backup: still running after 30000 ms, going on without it")
+        vm.until("a-backup\tstarting\tenabled")
+        vm.until("b-needs\tstopped\tenabled")
+        check(b"needs-runs" not in vm.log, "a unit does not wait for what it requires")
+        vm.until("slopinit: a-backup exited", at)
+        vm.until("[b-needs] needs-runs", at)
+        vm.until("[c-needs] chain-runs", at)
+
+
+CASES = [power_button, power_key, power_button_in_waits, endless_oneshot]
 
 
 if __name__ == "__main__":

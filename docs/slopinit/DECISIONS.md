@@ -424,3 +424,6 @@ without dispatching more control requests or starting new services.
   does not exist. Such a unit does not start.
 - **At most 64 unit files are read:** first those of enabled units, then by name, and not in the order of the directory. The
   message names those that are left out. A reload then changes nothing, because a unit that runs could be among them.
+- **A `oneshot` with `start_timeout = 0`** may still run for as long as it likes, but its start holds everything else up
+  for only 30 s. Then the boot goes on. Units that require it wait, and start when it has ended well. `slopctl start`
+  returns after the same 30 s, and the unit is `starting`. This changes D-019 and D-061.

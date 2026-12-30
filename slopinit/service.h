@@ -101,6 +101,7 @@ struct service {
     pid_t pid;
     int exit_status;
     char failure[SLOP_REASON_MAX]; /* why the last start or run failed, or empty */
+    int waiting;            /* at boot: to be started when what it requires has ended well */
     int manual_stop;
     int stop_failed;        /* a stop that must leave the unit failed (notify timeout) */
     int notify_fd;          /* listening readiness socket, -1 when not waiting */

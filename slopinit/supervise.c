@@ -27,6 +27,8 @@
 #include "util.h"
 
 #define NOTIFY_DIR "/run/slop/notify"
+/* How long the start of a oneshot without a start_timeout holds up everything else. */
+#define ENDLESS_WAIT_MS 30000U
 
 static void emit(struct service *svc, const char *stream, const char *data,
                  size_t len)
@@ -820,7 +822,9 @@ static int wait_notify_ready(struct service_table *table, struct service *svc)
 
 /*
  * Wait for a oneshot without stopping supervision: drain every service's output and
- * reap children. A oneshot gets start_timeout_ms to finish; a hung one is killed.
+ * reap children. A oneshot gets start_timeout_ms to finish; a hung one is killed. With
+ * start_timeout = 0 it may run for as long as it likes, but PID 1 goes on without it after
+ * ENDLESS_WAIT_MS: then it is still `starting`, and this returns 0.
  */
 static int wait_oneshot_child(struct service_table *table, struct service *svc)
 {
@@ -833,6 +837,11 @@ static int wait_oneshot_child(struct service_table *table, struct service *svc)
 
         if (shutdown_pending())
             return abandon_start(table, svc);
+        if (deadline == 0 && now >= svc->start_time_ms + ENDLESS_WAIT_MS) {
+            slop_log("slopinit: %s: still running after %u ms, going on without it\n",
+                     svc->name, ENDLESS_WAIT_MS);
+            return 0;
+        }
         if (deadline != 0 && now >= deadline) {
             slop_u64 kill_deadline = now + 2000U;
 
@@ -870,6 +879,7 @@ int supervise_start(struct service_table *table, struct service *svc,
     if (svc->pid > 0)
         return 0;
     svc->failure[0] = '\0';
+    svc->waiting = 0;
     if (service_is_broken(svc))
         return -1;
     out[0] = out[1] = err[0] = err[1] = -1;
@@ -959,6 +969,7 @@ int supervise_stop(struct service_table *table, struct service *svc)
     slop_u64 kill_deadline;
 
     notify_close(svc);
+    svc->waiting = 0;
     if (!svc->stop_failed)
         svc->failure[0] = '\0';
     if (svc->pid <= 0) {
@@ -993,6 +1004,51 @@ int supervise_stop(struct service_table *table, struct service *svc)
     return 0;
 }
 
+/* Can the unit, which the boot started or left waiting, still come to a good end? */
+static int still_starting(const struct service *svc)
+{
+    return svc->waiting || (svc->type == SERVICE_ONESHOT && svc->state == SERVICE_STARTING);
+}
+
+/* Go through what SVC requires: 1 if all of it is there, 0 if some of it is still starting. If a unit
+ * is down, return -1 and put its name into *down. */
+static int check_requirements(const struct service_table *table, const struct service *svc,
+                              const char **down)
+{
+    int ready = 1;
+    int i;
+
+    for (i = 0; i < svc->requires_count; i++) {
+        int dep = service_find(table, svc->requires[i]);
+
+        *down = svc->requires[i];
+        if (dep < 0)
+            return -1;
+        if (supervise_satisfies(&table->services[dep]))
+            continue;
+        if (!still_starting(&table->services[dep]))
+            return -1;
+        ready = 0;
+    }
+    return ready;
+}
+
+static void start_waiting(struct service_table *table, struct service *svc)
+{
+    const char *down = "";
+    int ready = check_requirements(table, svc, &down);
+
+    if (ready == 0)
+        return;
+    if (ready > 0) {
+        (void)supervise_start(table, svc, svc->type != SERVICE_SIMPLE);
+        return;
+    }
+    svc->waiting = 0;
+    svc->state = SERVICE_FAILED;
+    service_log_failure(svc, "required unit '%s' did not start", down);
+}
+
 void supervise_timers(struct service_table *table, int shutting_down)
 {
     slop_u64 now = slop_now_ms();
@@ -1010,6 +1066,8 @@ void supervise_timers(struct service_table *table, int shutting_down)
             (void)notify_timeout(table, svc, 0);
             continue;
         }
+        if (svc->waiting && !shutting_down)
+            start_waiting(table, svc);
         if (svc->state != SERVICE_RESTARTING)
             continue;
         if (shutting_down || now < svc->restart_at_ms)
@@ -1173,8 +1231,8 @@ int supervise_start_enabled(struct service_table *table, const int *order,
 
     for (i = 0; i < count; i++) {
         struct service *svc = &table->services[order[i]];
-        int j;
-        int missing = 0;
+        const char *down = "";
+        int ready;
 
         if (!svc->enabled)
             continue;
@@ -1182,17 +1240,15 @@ int supervise_start_enabled(struct service_table *table, const int *order,
             failures++;
             continue;
         }
-        for (j = 0; j < svc->requires_count; j++) {
-            int dep = service_find(table, svc->requires[j]);
-
-            if (dep < 0 || !supervise_satisfies(&table->services[dep])) {
-                missing = 1;
-                break;
-            }
+        ready = check_requirements(table, svc, &down);
+        if (ready == 0) {
+            svc->waiting = 1;
+            service_log_failure(svc, "waits for a required unit");
+            continue;
         }
-        if (missing) {
+        if (ready < 0) {
             svc->state = SERVICE_FAILED;
-            service_log_failure(svc, "required unit '%s' did not start", svc->requires[j]);
+            service_log_failure(svc, "required unit '%s' did not start", down);
             supervise_fail_dependents(table, svc->name);
             failures++;
             continue;

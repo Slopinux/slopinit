@@ -54,7 +54,7 @@ Only verified facts, current state only: replace outdated text, do not add a log
   change needs the Stage 6 #8 reload; cgroups wait for a later stage. The self-test
   image's fixed test accounts are fixtures, not the Stage 6 #9 system database.
 - A `oneshot` is waited for during boot and is killed after `start_timeout` (default
-  30 s; `0` disables the timeout). A `notify` unit is waited for up to `ready_timeout`
+  30 s). With `0` it is never killed, and after 30 s PID 1 goes on without it (slopinit-005). A `notify` unit is waited for up to `ready_timeout`
   (default 30 s; `0` disables) and a missed deadline is final: it is not retried by the
   restart policy, and its running dependents are stopped and failed (D-052). While PID 1
   waits for a oneshot or notify readiness, it drains service output but does not serve the

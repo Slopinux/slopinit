@@ -167,6 +167,15 @@ the index of these are in
   kernel; the service test proves the resulting process cannot `setuid(0)` or read a
   root-only file.
 
+## slopinit-001 — Ctrl-Alt-Del also interrupts rescue (2026-12-30)
+
+With the kernel's immediate reboot disabled, PID 1 must handle SIGINT even
+when the rescue shell is busy. Check the pending set while reaping with
+`WNOHANG` at the rescue polling interval. Leave SIGINT queued for signalfd,
+stop the rescue processes with the existing bounded waits and use the normal
+sync and reboot path. This changes D-077 for SIGINT only; SIGTERM still waits
+for shell exit.
+
 ## D-052 — Service readiness, reload reconciliation and required-unit failure policy
 
 - **Date:** 2026-12-05 · **Status:** implemented (Stage 6 #8).

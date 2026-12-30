@@ -9,9 +9,8 @@
  * started by hand; all of them root) is stopped first: SIGTERM and SIGCONT to every
  * process, at most RESCUE_TERM_WAIT_MS to exit, then SIGKILL and at most
  * RESCUE_KILL_WAIT_MS. Only then does the normal boot continue: units are loaded from
- * the repaired files and the login prompt appears. A SIGTERM or SIGINT sent to PID 1 from the
- * shell (kill -TERM 1 / kill -INT 1) is acted on when the shell exits instead: power
- * off or reboot without starting any unit.
+ * the repaired files and the login prompt appears. SIGINT (including Ctrl-Alt-Del)
+ * requests a clean restart even with a busy shell. SIGTERM is acted on at shell exit.
  *
  * This adds no privilege: whoever can edit the kernel command line can already boot
  * with init=/bin/slopsh. The option only makes that path usable (mounts, a
@@ -206,7 +205,8 @@ void rescue_run(void)
     /* Reap everything until the shell itself exits: orphans of the shell's commands
      * are reparented to PID 1 while it waits here. */
     for (;;) {
-        pid_t done = waitpid(-1, &status, 0);
+        sigset_t pending;
+        pid_t done = waitpid(-1, &status, WNOHANG);
 
         if (done == pid)
             break;
@@ -215,6 +215,17 @@ void rescue_run(void)
                 continue;
             slop_log("slopinit: rescue shell: waitpid failed: errno %d\n", errno);
             return;
+        }
+        /* Leave SIGINT queued for main's signalfd and use the same bounded
+         * cleanup for the shell itself as for its background jobs. */
+        if (sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 1) {
+            stop_leftovers();
+            return;
+        }
+        if (done == 0) {
+            struct timespec delay = { 0, RESCUE_POLL_MS * 1000000L };
+
+            (void)nanosleep(&delay, NULL);
         }
     }
     if (WIFEXITED(status))

@@ -29,12 +29,16 @@ would contain it.
 The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs slopinit with `slopctl`,
 `sloplogd`, `sloplog` and others. They stay in `Slopinux/slopinux` (see the end).
 
-- `make run-tests` boots Slopinux in QEMU with this build as PID 1, three times; in Slopinux/slopinux
+- `make run-tests` boots Slopinux in QEMU with this build as PID 1; in Slopinux/slopinux
   `make run-test-sdk` runs the first of them. `tests/slopinit/boot.sl` checks the mounts, `slopinit-control-test` (the next
   item), a `notify` unit that says it is ready and one that does not, the restart after a failure,
   `requires` and `after`, and that a stopped service has no process. `tests/slopinit/reboot.sl` sends the
   kept `REBOOT`, and the machine must restart. `run-test-ubsan` is `boot.sl` again with `slopinit-ubsan` as
   PID 1, where undefined behaviour ends in a kernel panic.
+- `run-test-cad` checks the kernel setting and a SIGINT reboot. `run-test-cad-disk`
+  uses `mke2fs` to make a temporary ext4 disk, writes a file in rescue mode,
+  sends Ctrl-Alt-Del through the QEMU keyboard while the shell is busy and
+  requires the clean restart log. A second boot reads the saved file.
 - `slopinit-control-test` runs as root in a booted Slopinux and sends PID 1 the requests of
   `tests/slopinit/control-messages.c` without `slopctl`. It checks the answer and the effect on a unit. As a
   `notify` unit it sends the kept `READY=1`. The list is only ever added to: every later version must
@@ -115,7 +119,7 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
 They run it with programs of other components, from `slopinit-selftest/` and `tests/slopinit-selftest/`
 (D-274). Until the images there take the published `slopinit` package, they build the copy of these files in
 that repository, which nobody edits any more. **So no test there sees a change that is made here**, and the
-boots here have no service accounts, terminals, journal or rescue shell. Before the release of a changed
+boots here do not cover the full service and journal integration. Before the release of a changed
 program, run `run-test-slopinit` with its variants and `journal-chain-test` in a checkout of
 Slopinux/slopinux with `slopinit/` and `tests/slopinit/` from here copied over its own. The package has no
 UBSan build (D-249).

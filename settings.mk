@@ -34,5 +34,9 @@ endef
 
 $(eval $(call PID1_TEST,run-test-reboot,tests/slopinit/reboot.sl,slopinit,[test] reboot.sl: the kept REBOOT,reboot))
 $(eval $(call PID1_TEST,run-test-cad,tests/slopinit/cad.sl,slopinit,slopinit: rebooting,reboot))
+QEMU_SUITES += run-test-cad-disk
+.PHONY: run-test-cad-disk
+run-test-cad-disk: $(BUILD)/.audit-slopinit
+	@$(PYTHON) scripts/tests/cad-disk.py "$(BUILD)" "$(KERNEL)"
 # A trap of the UBSan build ends PID 1, and the kernel panics.
 $(eval $(call PID1_TEST,run-test-ubsan,tests/slopinit/boot.sl,slopinit-ubsan,[result] boot-test: PASS,poweroff))

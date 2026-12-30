@@ -113,8 +113,7 @@ def main():
         elif mode == "frozen":
             (tree / "bin").mkdir()
             shutil.copy(Path(build, "bin/slopinit-control-test"), tree / "bin")
-            (tree / "test").write_text("slopctl status test >/dev/null && "
-                                       "exec /bin/slopinit-control-test frozen 2>/dev/ttyS0\n")
+            (tree / "test").write_text("exec /bin/slopinit-control-test frozen 2>/dev/ttyS0\n")
         elif mode == "disk":
             # Only the foreground child can announce readiness. Keep it waiting
             # on serial input; the keyboard event goes to QEMU's monitor instead.

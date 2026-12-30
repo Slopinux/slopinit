@@ -105,11 +105,14 @@ static int frozen_console(void)
     char answer[512];
     int fd = -1;
     int result = 1;
+    const char *step = "open console";
 
     if (console < 0)
-        return 1;
+        goto out;
+    step = "read termios";
     if (tcgetattr(console, &mode) != 0)
         goto out;
+    step = "set up flow control and SIGTERM";
     mode.c_iflag |= IXON;
     mode.c_cc[VSTOP] = 19;
     if (tcsetattr(console, TCSANOW, &mode) != 0 ||
@@ -117,8 +120,22 @@ static int frozen_console(void)
         sigprocmask(SIG_BLOCK, &set, NULL) != 0)
         goto out;
     fd = signalfd(-1, &set, SFD_CLOEXEC);
-    if (fd < 0 || write(console, ".", 1) != 1 || slop_write_all(2, "tty-ready\n", 10) != 0)
+    if (fd < 0)
         goto out;
+    step = "initial console write";
+    /* PID 1 may still hold the tty write lock while logging boot. Only
+     * ask QEMU to press Ctrl-S after a successful non-blocking write. */
+    for (int tries = 0;; tries++) {
+        struct timespec delay = { 0, 20000000 };
+        ssize_t n = write(console, ".", 1);
+        if (n == 1)
+            break;
+        if (n >= 0 || errno != EAGAIN || tries >= 100 || nanosleep(&delay, NULL) != 0)
+            goto out;
+    }
+    if (slop_write_all(2, "tty-ready\n", 10) != 0)
+        goto out;
+    step = "wait for Ctrl-S";
     /* A transient EAGAIN from another writer is not evidence of Ctrl-S. */
     for (int blocked = 0; blocked < 3;) {
         struct timespec delay = { 0, 20000000 };
@@ -132,12 +149,14 @@ static int frozen_console(void)
         if (nanosleep(&delay, NULL) != 0)
             goto out;
     }
+    step = "write service output";
     if (slop_write_all(2, "tty-frozen\n", 11) != 0)
         goto out;
     for (int i = 0; i < 32; i++) {
         if (slop_write_all(1, "service output\n", 15) != 0)
             goto out;
     }
+    step = "STATUS and SIGTERM";
     if (control_request("STATUS test\n", answer, sizeof answer) != 0 ||
         strstr(answer, "state=running\n") == NULL ||
         slop_write_all(2, "control-ok\n", 11) != 0 ||
@@ -146,9 +165,11 @@ static int frozen_console(void)
         goto out;
     result = slop_write_all(2, "term-frozen\n", 12) != 0;
 out:
+    if (result != 0)
+        (void)fprintf(stderr, "cad-frozen: %s: errno %d\n", step, errno);
     if (fd >= 0 && close(fd) != 0)
         result = 1;
-    if (close(console) != 0)
+    if (console >= 0 && close(console) != 0)
         result = 1;
     return result;
 }

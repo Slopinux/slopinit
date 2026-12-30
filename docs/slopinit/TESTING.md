@@ -41,7 +41,9 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   PID 1 waits for a oneshot. Require both requests, no start of the stalled
   unit and a kernel reboot.
 - `run-test-cad-frozen` puts `/dev/console` on tty1 and reads progress
-  on ttyS0. QEMU sends Ctrl-S. The guest verifies that output would
+  on ttyS0. Require a successful console write before QEMU sends Ctrl-S;
+  a non-blocking write can see EAGAIN during boot logging. The guest
+  then verifies that output would
   block, sends 32 lines through PID 1 and requires a STATUS reply.
   Ctrl-Alt-Del must then deliver SIGTERM to the service with output still
   stopped and restart the kernel, without a Ctrl-Q.

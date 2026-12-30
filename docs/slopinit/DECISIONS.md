@@ -176,6 +176,10 @@ stop the rescue processes with the existing bounded waits and use the normal
 sync and reboot path. This changes D-077 for SIGINT only; SIGTERM still waits
 for shell exit.
 
+Once PID 1 reads a shutdown request it proceeds directly to shutdown.
+After signalfd consumes SIGINT a later synchronous START in the same poll
+batch cannot see it in `sigpending` and could wait indefinitely.
+
 ## D-052 — Service readiness, reload reconciliation and required-unit failure policy
 
 - **Date:** 2026-12-05 · **Status:** implemented (Stage 6 #8).

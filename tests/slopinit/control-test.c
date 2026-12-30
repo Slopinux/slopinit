@@ -6,6 +6,7 @@
  *        slopinit-control-test ready     as a unit with type = notify: say that it is ready, and stay
  *        slopinit-control-test reboot    the kept REBOOT, and wait for the end
  */
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +66,14 @@ int main(int argc, char **argv)
 {
     char answer[64];
 
+    if (argc == 2 && strcmp(argv[1], "cad") == 0) {
+        /* PID 1 is waiting for this oneshot, so both events will be
+         * pending when it returns to the main poll loop. */
+        int fd = queue_request("START stall\n");
+        if (fd < 0 || kill(1, SIGINT) != 0)
+            return 1;
+        return close(fd) != 0;
+    }
     if (argc == 2 && strcmp(argv[1], "ready") == 0) {
         if (send_ready() != 0)
             return 1;

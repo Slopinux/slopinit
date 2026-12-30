@@ -35,7 +35,10 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   `requires` and `after`, and that a stopped service has no process. `tests/slopinit/reboot.sl` sends the
   kept `REBOOT`, and the machine must restart. `run-test-ubsan` is `boot.sl` again with `slopinit-ubsan` as
   PID 1, where undefined behaviour ends in a kernel panic.
-- `run-test-cad` checks the kernel setting and a SIGINT reboot. `run-test-cad-disk`
+- `run-test-cad` checks the kernel setting and a SIGINT reboot. While PID 1
+  waits for a oneshot, that unit queues START for another oneshot with no
+  start timeout and sends SIGINT. Starting the queued unit fails the test.
+  `run-test-cad-disk`
   uses `mke2fs` to make a temporary ext4 disk, writes a file in rescue mode,
   and starts a foreground script that announces readiness and waits for input.
   Only then does QEMU send Ctrl-Alt-Del. Before the SIGINT reboot message,

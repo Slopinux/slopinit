@@ -34,6 +34,7 @@ endef
 
 $(eval $(call PID1_TEST,run-test-reboot,tests/slopinit/reboot.sl,slopinit,[test] reboot.sl: the kept REBOOT,reboot))
 $(eval $(call PID1_TEST,run-test-cad,tests/slopinit/cad.sl,slopinit,slopinit: rebooting,reboot))
+run-test-cad: export UNEXPECTED_PATTERN := slopinit: started stall
 QEMU_SUITES += run-test-cad-disk
 .PHONY: run-test-cad-disk
 run-test-cad-disk: $(BUILD)/.audit-slopinit

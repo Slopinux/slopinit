@@ -385,22 +385,13 @@ int main(int argc, char **argv)
         for (i = 0; i < count; i++) {
             if (fds[i].revents == 0)
                 continue;
-            if (indexes[i] == -2) {
+            if (indexes[i] == -2 || (indexes[i] < 0 && fds[i].fd == control_socket)) {
                 control_handle(&control);
-                if (control.shutdown_request != 0) {
+                if (control.shutdown_request != 0)
                     shutdown_request = control.shutdown_request;
-                    control.shutdown_request = 0;
-                }
             } else if (indexes[i] < 0) {
-                if (fds[i].fd == control_socket) {
-                    control_handle(&control);
-                    if (control.shutdown_request != 0) {
-                        shutdown_request = control.shutdown_request;
-                        control.shutdown_request = 0;
-                    }
-                } else if (fds[i].fd == signal_fd) {
+                if (fds[i].fd == signal_fd)
                     handle_signals(&shutdown_request);
-                }
             } else if (indexes[i] < table.count) {
                 struct service *svc = &table.services[indexes[i]];
 
@@ -414,12 +405,14 @@ int main(int argc, char **argv)
                         supervise_read(svc);
                 }
             }
+            /* Once signalfd consumes SIGINT, a synchronous START cannot see
+             * it in sigpending(). Do not dispatch another client or timer. */
+            if (shutdown_request != 0)
+                shutdown_system(shutdown_request);
         }
         supervise_reap(&table, shutting_down);
         supervise_timers(&table, shutting_down);
         logfwd_flush();
-        if (shutdown_request != 0)
-            shutdown_system(shutdown_request);
     }
     return 0;
 }

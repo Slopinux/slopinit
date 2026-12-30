@@ -10,6 +10,9 @@
 #define KEPT_POWEROFF "POWEROFF\n"
 #define KEPT_REBOOT "REBOOT\n"
 
+/* Return the open socket after sending the request, before the reply. */
+int queue_request(const char *request);
+
 /* Send exactly these bytes to PID 1, without slopctl, and read the whole answer, at most cap - 1
  * bytes. Returns 0 if they were sent. */
 int control_request(const char *request, char *answer, unsigned long cap);

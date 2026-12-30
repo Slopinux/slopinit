@@ -628,6 +628,8 @@ void control_handle(struct control_context *context)
                     if (buffer[j] == '\n') {
                         client->input[client->len - 1] = '\0';
                         process_client(context, i);
+                        if (context->shutdown_request != 0)
+                            return;
                         break;
                     }
                 }

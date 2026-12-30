@@ -50,14 +50,12 @@ static const struct kept_request kept_requests[] = {
     { "START no-such-unit\n", "ERR ", "", "\n", "\nstate=stopped\nenabled=no\n", 0 },
 };
 
-int control_request(const char *request, char *answer, unsigned long cap)
+int queue_request(const char *request)
 {
     struct sockaddr_un addr;
     size_t length = strlen(request);
-    size_t used = 0;
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 
-    answer[0] = '\0';
     if (fd < 0)
         return -1;
     memset(&addr, 0, sizeof addr);
@@ -68,6 +66,17 @@ int control_request(const char *request, char *answer, unsigned long cap)
         (void)close(fd);
         return -1;
     }
+    return fd;
+}
+
+int control_request(const char *request, char *answer, unsigned long cap)
+{
+    size_t used = 0;
+    int fd = queue_request(request);
+
+    answer[0] = '\0';
+    if (fd < 0)
+        return -1;
     while (used + 1 < cap) {
         ssize_t n = read(fd, answer + used, cap - used - 1);
 

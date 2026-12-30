@@ -38,7 +38,9 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
 - `run-test-cad` checks the kernel setting and a SIGINT reboot. `run-test-cad-disk`
   uses `mke2fs` to make a temporary ext4 disk, writes a file in rescue mode,
   sends Ctrl-Alt-Del through the QEMU keyboard while the shell is busy and
-  requires the clean restart log. A second boot reads the saved file.
+  reads the serial log through EOF and requires `reboot: Restarting system`.
+  A panic or poweroff fails the test even on a zero QEMU exit status.
+  A second boot reads the saved file.
 - `slopinit-control-test` runs as root in a booted Slopinux and sends PID 1 the requests of
   `tests/slopinit/control-messages.c` without `slopctl`. It checks the answer and the effect on a unit. As a
   `notify` unit it sends the kept `READY=1`. The list is only ever added to: every later version must

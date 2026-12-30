@@ -38,8 +38,14 @@ def boot(args, first):
                     monitor.sendall(b"sendkey ctrl-alt-delete\n")
                     expect(b"slopinit: SIGINT: reboot", 25)
                     expect(b"slopinit: rebooting", 25)
-                if vm.wait(timeout=30) != 0 or b"Kernel panic" in log:
-                    raise RuntimeError("expected clean reboot")
+                # PID 1 prints "rebooting" before reboot(2). Drain through
+                # EOF: with -no-reboot, even panic=1 can exit QEMU with 0.
+                tail, _ = vm.communicate(timeout=30)
+                log.extend(tail)
+                if (vm.returncode != 0 or b"Kernel panic" in log or
+                        b"reboot: Power down" in log or
+                        b"reboot: Restarting system" not in log):
+                    raise RuntimeError(f"expected clean reboot: {log[-1000:]!r}")
             else:
                 expect(b"\nsaved\r\n")
         finally:

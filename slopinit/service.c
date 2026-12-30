@@ -20,16 +20,21 @@
 #include "slopconfig.h"
 #include "util.h"
 
+#define WARNING "warning: "
+
 /* A reason is one field of a line in the control protocol, but a service file can hold any byte. */
+static void clean_reason(char *reason)
+{
+    for (; *reason != '\0'; reason++) {
+        if ((unsigned char)*reason < ' ' || *reason == 0x7f)
+            *reason = '?';
+    }
+}
+
 static void set_reason(char reason[SLOP_REASON_MAX], const char *format, va_list ap)
 {
-    size_t i;
-
     (void)vsnprintf(reason, SLOP_REASON_MAX, format, ap);
-    for (i = 0; reason[i] != '\0'; i++) {
-        if ((unsigned char)reason[i] < ' ' || reason[i] == 0x7f)
-            reason[i] = '?';
-    }
+    clean_reason(reason);
 }
 
 /* Log an error in the service files. SVC, if it is about one service, cannot be started then. */
@@ -47,10 +52,27 @@ static void set_error(struct service_table *table, struct service *svc,
     if (svc == NULL)
         return;
     svc->config_error = 1;
-    if (svc->problem[0] == '\0')
+    if (svc->problem[0] == '\0' || strncmp(svc->problem, WARNING, sizeof WARNING - 1) == 0)
         memcpy(svc->problem, table->last_error, sizeof svc->problem);
     if (!service_is_active(svc))
         svc->state = SERVICE_FAILED;
+}
+
+/* Log a mistake that does not keep SVC from starting. */
+static void set_warning(const struct service_table *table, struct service *svc,
+                        const char *format, ...)
+{
+    char text[SLOP_REASON_MAX] = WARNING;
+    va_list ap;
+
+    va_start(ap, format);
+    (void)vsnprintf(text + sizeof WARNING - 1, sizeof text - (sizeof WARNING - 1), format, ap);
+    va_end(ap);
+    clean_reason(text);
+    if (!table->quiet)
+        slop_log("slopinit: %s\n", text);
+    if (svc->problem[0] == '\0')
+        memcpy(svc->problem, text, sizeof svc->problem);
 }
 
 void service_note_failure(struct service *svc, const char *format, ...)
@@ -150,6 +172,21 @@ static int parse_deps(char deps[SLOP_DEP_MAX][SLOP_NAME_MAX], int *count,
         token = strtok_r(NULL, " ,\t", &save);
     }
     return 0;
+}
+
+/* `after` is only an order, so a name that cannot be used is left out and the rest counts. */
+static void parse_after(struct service_table *table, struct service *svc,
+                        const struct slop_config_entry *entry)
+{
+    char *save = NULL;
+    char *token = strtok_r(entry->value, " ,\t", &save);
+
+    while (token != NULL) {
+        if (add_dep(svc->after, &svc->after_count, token) != 0)
+            set_warning(table, svc, "%s:%zu: after '%s' is ignored: %s", entry->path, entry->line,
+                        token, slop_valid_name(token) ? "too many names" : "not a service name");
+        token = strtok_r(NULL, " ,\t", &save);
+    }
 }
 
 static int parse_seconds(const char *value, unsigned int *ms)
@@ -470,10 +507,7 @@ static int parse_unit_line(void *context, const struct slop_config_entry *entry)
         (void)snprintf(svc->tty, sizeof svc->tty, "%s", value);
         svc->has_tty = 1;
     } else if (strcmp(key, "after") == 0) {
-        if (parse_deps(svc->after, &svc->after_count, value) != 0) {
-            set_error(table, svc, "%s:%zu: invalid after list", path, line);
-            return 1;
-        }
+        parse_after(table, svc, entry);
     } else if (strcmp(key, "requires") == 0) {
         if (parse_deps(svc->requires, &svc->requires_count, value) != 0) {
             set_error(table, svc, "%s:%zu: invalid requires list", path, line);
@@ -568,10 +602,6 @@ static int add_unit(struct service_table *table, const char *name,
 {
     struct service *svc;
 
-    if (table->count >= SLOP_MAX_SERVICES) {
-        set_error(table, NULL, "too many services (max %d)", SLOP_MAX_SERVICES);
-        return -1;
-    }
     if (service_find(table, name) >= 0) {
         set_error(table, NULL, "%s: duplicate service name", path);
         return -1;
@@ -581,10 +611,55 @@ static int add_unit(struct service_table *table, const char *name,
     return parse_unit(svc, path, table);
 }
 
-static int load_available(struct service_table *table, const char *directory)
+/* The unit files that are read. */
+struct unit_names {
+    struct {
+        char name[SLOP_NAME_MAX];
+        int enabled;
+    } units[SLOP_MAX_UNITS];
+    int count;
+    int left_out;
+    char left_out_names[256];
+};
+
+/* Which files are read must not depend on the order of the directory: those of enabled units come
+ * first, and then their names count. A name behind the last place is left out. */
+static void add_name(struct unit_names *names, const char *name, int enabled)
 {
+    const char *last = name;
+    size_t used = strlen(names->left_out_names);
+    int place = names->count;
+
+    while (place > 0 && (enabled != names->units[place - 1].enabled
+                             ? enabled
+                             : strcmp(name, names->units[place - 1].name) < 0))
+        place--;
+    if (names->count == SLOP_MAX_UNITS) {
+        if (place < SLOP_MAX_UNITS)
+            last = names->units[SLOP_MAX_UNITS - 1].name;
+        names->left_out++;
+        if (used + strlen(last) + 2 < sizeof names->left_out_names)
+            (void)snprintf(names->left_out_names + used, sizeof names->left_out_names - used,
+                           " %s", last);
+        if (place == SLOP_MAX_UNITS)
+            return;
+        names->count--;
+    }
+    memmove(&names->units[place + 1], &names->units[place],
+            (size_t)(names->count - place) * sizeof names->units[0]);
+    (void)snprintf(names->units[place].name, SLOP_NAME_MAX, "%s", name);
+    names->units[place].enabled = enabled;
+    names->count++;
+}
+
+static int load_available(struct service_table *table, const char *directory,
+                          const char *enabled)
+{
+    static struct unit_names names;
+    char path[SLOP_PATH_MAX];
     DIR *dir;
     struct dirent *entry;
+    int i;
 
     dir = opendir(directory);
     if (dir == NULL) {
@@ -593,9 +668,10 @@ static int load_available(struct service_table *table, const char *directory)
         set_error(table, NULL, "%s: cannot open: errno %d", directory, errno);
         return -1;
     }
+    memset(&names, 0, sizeof names);
     while ((entry = readdir(dir)) != NULL) {
         char name[SLOP_NAME_MAX];
-        char path[SLOP_PATH_MAX];
+        struct stat st;
         size_t len;
 
         if (entry->d_name[0] == '.')
@@ -613,15 +689,26 @@ static int load_available(struct service_table *table, const char *directory)
             set_error(table, NULL, "%s: invalid service name", name);
             continue;
         }
-        if (snprintf(path, sizeof path, "%s/%s", directory, entry->d_name) >=
-            (int)sizeof path) {
+        if (snprintf(path, sizeof path, "%s/%s", enabled, entry->d_name) >= (int)sizeof path ||
+            snprintf(path, sizeof path, "%s/%s", directory, entry->d_name) >= (int)sizeof path) {
             set_error(table, NULL, "%s: path too long", entry->d_name);
             continue;
         }
-        if (add_unit(table, name, path) != 0)
-            continue;
+        (void)snprintf(path, sizeof path, "%s/%s", enabled, entry->d_name);
+        add_name(&names, name, lstat(path, &st) == 0);
     }
     (void)closedir(dir);
+    if (names.left_out > 0) {
+        table->left_out = names.left_out;
+        set_error(table, NULL, "%s: only %d service files are read, %d are left out:%s%s", directory,
+                  SLOP_MAX_UNITS, names.left_out, names.left_out_names,
+                  strlen(names.left_out_names) + SLOP_NAME_MAX >= sizeof names.left_out_names
+                      ? " ..." : "");
+    }
+    for (i = 0; i < names.count; i++) {
+        (void)snprintf(path, sizeof path, "%s/%s.conf", directory, names.units[i].name);
+        (void)add_unit(table, names.units[i].name, path);
+    }
     return 0;
 }
 
@@ -681,7 +768,9 @@ static int load_enabled(struct service_table *table, const char *directory)
         name[name_len] = '\0';
         index = service_find(table, name);
         if (index < 0) {
-            set_error(table, NULL, "%s: enabled unit has no available definition", name);
+            /* load_available has said it already if the file was left out. */
+            if (table->left_out == 0)
+                set_error(table, NULL, "%s: enabled unit has no available definition", name);
             continue;
         }
         if (snprintf(path, sizeof path, "%s/%s", directory, entry->d_name) >=
@@ -745,7 +834,7 @@ int service_load(struct service_table *table, const char *available,
     int result = 0;
 
     memset(table, 0, sizeof *table);
-    if (load_available(table, available) != 0)
+    if (load_available(table, available, enabled) != 0)
         result = -1;
     sort_units(table);
     for (i = 0; i < table->count; i++)
@@ -767,87 +856,131 @@ int service_find(const struct service_table *table, const char *name)
     return -1;
 }
 
-static int dependency_count(const struct service *svc, const char *name)
-{
-    int count = 0;
-    int i;
+/* What unit i has to wait for: edges[i][j] is 0 or how it names unit j. */
+#define EDGE_AFTER 1
+#define EDGE_REQUIRES 2
+static unsigned char edges[SLOP_MAX_SERVICES][SLOP_MAX_SERVICES];
 
-    for (i = 0; i < svc->after_count; i++) {
-        if (strcmp(svc->after[i], name) == 0)
-            count++;
+static void find_edges(struct service_table *table)
+{
+    int i;
+    int d;
+
+    memset(edges, 0, sizeof edges);
+    for (i = 0; i < table->count; i++) {
+        struct service *svc = &table->services[i];
+
+        svc->cycle = 0;
+        for (d = 0; d < svc->after_count; d++) {
+            int other = service_find(table, svc->after[d]);
+
+            if (other < 0)
+                set_warning(table, svc, "%s: after refers to unknown service '%s'",
+                            svc->name, svc->after[d]);
+            else
+                edges[i][other] = EDGE_AFTER;
+        }
+        for (d = 0; d < svc->requires_count; d++) {
+            int other = service_find(table, svc->requires[d]);
+
+            if (other < 0)
+                set_error(table, svc, "%s: requires refers to unknown service '%s'",
+                          svc->name, svc->requires[d]);
+            else
+                edges[i][other] = EDGE_REQUIRES;
+        }
     }
-    for (i = 0; i < svc->requires_count; i++) {
-        if (strcmp(svc->requires[i], name) == 0)
-            count++;
+}
+
+/* A unit that is not in `used` and for which i has to wait, or -1. */
+static int next_edge(const struct service_table *table, const int *used, int i)
+{
+    int j;
+
+    for (j = 0; j < table->count; j++) {
+        if (!used[j] && edges[i][j] != 0)
+            return j;
     }
-    return count;
+    return -1;
+}
+
+/*
+ * Every unit that is not in `used` waits for another one, so there is a circle. If one of its units
+ * only wants to start after the next one, that wish is dropped. A circle of nothing but `requires`
+ * cannot be started: its units are marked and put into `used`.
+ */
+static void break_circle(struct service_table *table, int *used)
+{
+    int path[SLOP_MAX_SERVICES + 1];
+    int place[SLOP_MAX_SERVICES];
+    char text[SLOP_REASON_MAX / 2];
+    size_t length = 0;
+    int count = 0;
+    int first;
+    int i = 0;
+
+    memset(place, -1, sizeof place);
+    while (used[i])
+        i++;
+    while (place[i] < 0) {
+        place[i] = count;
+        path[count++] = i;
+        i = next_edge(table, used, i);
+    }
+    first = place[i];
+    path[count] = i;
+    text[0] = '\0';
+    for (i = first; i <= count && length < sizeof text; i++)
+        length += (size_t)snprintf(text + length, sizeof text - length, "%s%s",
+                                   i == first ? "" : " -> ", table->services[path[i]].name);
+    for (i = first; i < count; i++) {
+        struct service *svc = &table->services[path[i]];
+
+        if (edges[path[i]][path[i + 1]] == EDGE_AFTER) {
+            edges[path[i]][path[i + 1]] = 0;
+            set_warning(table, svc, "%s: after '%s' is ignored, they wait for each other: %s",
+                        svc->name, table->services[path[i + 1]].name, text);
+            return;
+        }
+    }
+    for (i = first; i < count; i++) {
+        struct service *svc = &table->services[path[i]];
+
+        svc->cycle = 1;
+        used[path[i]] = 1;
+        set_error(table, svc, "%s: dependency cycle: %s", svc->name, text);
+    }
 }
 
 int service_order(struct service_table *table, int *order, int max)
 {
-    int indegree[SLOP_MAX_SERVICES];
     int used[SLOP_MAX_SERVICES];
     int count = 0;
     int i;
 
     if (table->count > SLOP_MAX_SERVICES || table->count > max)
         return -1;
-    memset(indegree, 0, sizeof indegree);
     memset(used, 0, sizeof used);
-
-    for (i = 0; i < table->count; i++) {
-        struct service *svc = &table->services[i];
-        int d;
-
-        svc->cycle = 0;
-        for (d = 0; d < svc->after_count; d++) {
-            if (service_find(table, svc->after[d]) < 0) {
-                set_error(table, svc, "%s: after refers to unknown service '%s'",
-                          svc->name, svc->after[d]);
-            } else {
-                indegree[i]++;
-            }
-        }
-        for (d = 0; d < svc->requires_count; d++) {
-            if (service_find(table, svc->requires[d]) < 0) {
-                set_error(table, svc, "%s: requires refers to unknown service '%s'",
-                          svc->name, svc->requires[d]);
-            } else {
-                indegree[i]++;
-            }
-        }
-    }
-
+    find_edges(table);
     for (;;) {
-        int pick = -1;
+        int waiting = 0;
 
         for (i = 0; i < table->count; i++) {
-            if (!used[i] && indegree[i] == 0 && !table->services[i].cycle) {
-                pick = i;
+            if (used[i])
+                continue;
+            if (next_edge(table, used, i) < 0)
                 break;
-            }
+            waiting = 1;
         }
-        if (pick < 0)
-            break;
-        used[pick] = 1;
-        order[count++] = pick;
-        for (i = 0; i < table->count; i++) {
-            if (!used[i])
-                indegree[i] -= dependency_count(&table->services[i],
-                                                table->services[pick].name);
-        }
-    }
-
-    if (count < table->count) {
-        for (i = 0; i < table->count; i++) {
-            if (!used[i]) {
-                table->services[i].cycle = 1;
-                set_error(table, &table->services[i], "%s: dependency cycle",
-                          table->services[i].name);
-            }
+        if (i < table->count) {
+            used[i] = 1;
+            order[count++] = i;
+        } else if (waiting) {
+            break_circle(table, used);
+        } else {
+            return count;
         }
     }
-    return count;
 }
 
 int service_is_broken(const struct service *svc)

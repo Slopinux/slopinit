@@ -411,3 +411,16 @@ without dispatching more control requests or starting new services.
   started again after its end. A service never starts with an identity that cannot be resolved now.
 - **Repaired files:** an enabled unit that could not start because of its file is started when a reload finds it right.
 - **Removed files:** a running unit is `stopped` as before. One without a process is now `removed`, not `unchanged`.
+
+## slopinit-005 — One wrong service file does not take the logins away
+
+- **Date:** 2026-12-30 · **Status:** implemented; changes D-019 and D-079.
+- **Problem:** a missing or wrong file of a service that the logins name in `after`, a circle, or too many files kept
+  both logins from starting. Only the Live medium could repair that.
+- **`after` is only an order.** A name in it that is unknown or invalid is ignored with a warning. In a circle with an
+  `after`, the first such wish is ignored, counted from the unit whose name comes first, and the warning shows the
+  circle. A circle of nothing but `requires` stays an error of its units. A unit that only comes after them starts.
+- **What stays an error:** every other mistake in a file, an unknown `requires`, and a user, group or program that
+  does not exist. Such a unit does not start.
+- **At most 64 unit files are read:** first those of enabled units, then by name, and not in the order of the directory. The
+  message names those that are left out. A reload then changes nothing, because a unit that runs could be among them.

@@ -412,6 +412,12 @@ static void handle_reload(struct control_context *context, const char *name,
                              : "directory error");
         return;
     }
+    if (fresh_table.left_out > 0) {
+        /* A service that runs could be among them, and it must not be stopped for that. */
+        (void)out_printf(out, cap, used, "ERR nothing is changed: there are %d service files more than "
+                         "the %d that are read\n", fresh_table.left_out, SLOP_MAX_UNITS);
+        return;
+    }
     (void)service_order(&fresh_table, fresh_order, SLOP_MAX_SERVICES);
     /* service_load and service_order have logged each of them. */
     if (fresh_table.errors != 0)

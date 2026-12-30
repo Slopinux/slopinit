@@ -7,6 +7,7 @@
 #include "util.h"
 
 #define SLOP_MAX_SERVICES 64
+#define SLOP_MAX_UNITS SLOP_MAX_SERVICES /* service files that are read */
 #define SLOP_NAME_MAX 64
 #define SLOP_PATH_MAX 256
 #define SLOP_ARG_MAX 32
@@ -88,7 +89,8 @@ struct service {
     int requires_count;
     int enabled;
     int config_error;
-    char problem[SLOP_REASON_MAX]; /* what is wrong in its file, or empty */
+    char problem[SLOP_REASON_MAX]; /* what is wrong in its file, or empty; with
+                                    * "warning: " it can be started all the same */
     int cycle;
     int identity_error;     /* the user or group cannot be resolved */
     int kept;               /* the file is wrong since a reload; this is the definition before */
@@ -121,6 +123,7 @@ struct service_table {
     int count;
     char last_error[SLOP_REASON_MAX];
     int errors;
+    int left_out;           /* service files over the limit */
     int quiet;              /* do not log the errors: they have been logged already */
 };
 
@@ -142,8 +145,9 @@ const char *service_reason(const struct service *svc);
 
 int service_find(const struct service_table *table, const char *name);
 
-/* Topological order over after/requires. Units in a cycle are marked and excluded;
- * returns the number ordered, or -1 on error. */
+/* Topological order over after/requires. `after` is only an order: an unknown name in it is a warning,
+ * and so is a cycle that has an `after`, which is then ignored. Units in a cycle of `requires` are
+ * marked and excluded. Returns the number ordered, or -1 on error. */
 int service_order(struct service_table *table, int *order, int max);
 
 const char *service_state_name(enum service_state state);

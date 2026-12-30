@@ -184,3 +184,29 @@ rm "$units/session.conf" "$units/typo.conf"
 says stopped "	it has no file any more"
 grep -q -F "typo	removed" /tmp/reload || fail "typo is not removed: $(cat /tmp/reload)"
 rm /etc/slop/services/enabled/session.conf
+
+# `after` is only an order, so mistakes in it are warnings: an unknown service, and a circle.
+printf 'exec = /bin/sleep\narg = 3600\nstop_timeout = 1\nafter = nowhere\n' >"$units/lost.conf"
+printf 'exec = /bin/sleep\narg = 3600\nstop_timeout = 1\nafter = lost\n' >"$units/round.conf"
+slopctl reload >/tmp/reload
+slopctl start lost || fail "an unknown name in after stops a service"
+echo 'after = round' >>"$units/lost.conf"
+slopctl reload >/tmp/reload
+grep -q -F "lost	stopped	warning: " /tmp/reload || fail "no warning: $(cat /tmp/reload)"
+slopctl start lost || fail "a circle stops a service"
+slopctl start round || fail "a circle stops a service"
+slopctl stop lost
+slopctl stop round
+i=0
+while [ "$i" -lt 70 ]; do
+    echo 'exec = /bin/true' >"$units/x$i.conf"
+    i=$((i + 1))
+done
+if said=$(slopctl reload 2>&1); then
+    fail "reload with too many files: $said"
+fi
+case $said in
+    "slopctl: nothing is changed: there are "*) ;;
+    *) fail "reload with too many files says '$said'" ;;
+esac
+rm "$units"/x*.conf

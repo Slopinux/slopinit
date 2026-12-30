@@ -293,25 +293,117 @@ static void test_disabled_and_invalid(void)
           "a wrong enabled target does not enable the unit");
     check(table.errors > 0, "a wrong enabled target is reported");
 
-    /* A cycle is detected and excluded from the order. */
+    /* A cycle of requires is detected and excluded from the order. */
     clear_tree();
     make_tree();
     write_text(AVAILABLE "/cycle-a.conf",
                "exec = /bin/a\n"
-               "after = cycle-b\n");
+               "requires = cycle-b\n");
     write_text(AVAILABLE "/cycle-b.conf",
                "exec = /bin/b\n"
+               "requires = cycle-a\n"
+               "after = cycle-a\n");
+    write_text(AVAILABLE "/gamma.conf",
+               "exec = /bin/c\n"
                "after = cycle-a\n");
     count = service_load(&table, AVAILABLE, ENABLED);
-    check(count == 2, "cycle units load");
+    check(count == 3, "cycle units load");
     {
         int order[SLOP_MAX_SERVICES];
         int ordered = service_order(&table, order, SLOP_MAX_SERVICES);
 
-        check(ordered == 0, "a two-unit cycle has no order");
+        check(ordered == 1 && order[0] == 2 && !service_is_broken(&table.services[2]),
+              "a two-unit cycle of requires has no order, and what comes after it has one");
         check(table.services[0].cycle == 1 && table.services[1].cycle == 1,
               "every unit in the cycle is marked");
-        check(table.errors > 0, "the cycle is reported");
+        check(table.errors > 0 &&
+                  strcmp(service_reason(&table.services[1]),
+                         "cycle-b: dependency cycle: cycle-a -> cycle-b -> cycle-a") == 0,
+              "the cycle is reported");
+    }
+}
+
+static int position(const struct service_table *table, const int *order, int count,
+                    const char *name)
+{
+    int i;
+
+    for (i = 0; i < count; i++) {
+        if (strcmp(table->services[order[i]].name, name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* `after` is only an order: no mistake in it keeps a unit from starting. */
+static void test_after_mistakes(void)
+{
+    static struct service_table table;
+    int order[SLOP_MAX_SERVICES];
+    int broken = 0;
+    int warnings = 0;
+    int count;
+
+    clear_tree();
+    make_tree();
+    write_text(AVAILABLE "/alpha.conf", "exec = /bin/a\nafter = nowhere beta\n");
+    write_text(AVAILABLE "/beta.conf", "exec = /bin/b\nafter = ../x gamma\n");
+    write_text(AVAILABLE "/gamma.conf", "exec = /bin/c\nafter = alpha\nrequires = same\n");
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/d\nafter = keep\n");
+    write_text(AVAILABLE "/same.conf", "exec = /bin/e\nafter = gamma\n");
+    (void)service_load(&table, AVAILABLE, ENABLED);
+    count = service_order(&table, order, SLOP_MAX_SERVICES);
+    check(count == 5 && table.errors == 0, "units with mistakes in after are all ordered");
+    for (int i = 0; i < table.count; i++) {
+        broken += service_is_broken(&table.services[i]);
+        warnings += strncmp(service_reason(&table.services[i]), "warning: ", 9) == 0;
+    }
+    check(broken == 0 && warnings == 4, "such a unit can be started and has a warning");
+    check(strcmp(service_reason(&table.services[0]),
+                 "warning: alpha: after refers to unknown service 'nowhere'") == 0 &&
+              strcmp(service_reason(&table.services[1]), "warning: " AVAILABLE
+                     "/beta.conf:2: after '../x' is ignored: not a service name") == 0,
+          "the warning names an unknown and an invalid name");
+    check(position(&table, order, count, "same") < position(&table, order, count, "gamma"),
+          "a circle never breaks a requires");
+    check(position(&table, order, count, "gamma") < position(&table, order, count, "beta"),
+          "the other after lines of a circle still count");
+}
+
+static void test_too_many_units(void)
+{
+    static struct service_table table;
+    char path[128];
+    char name[16];
+    int i;
+
+    clear_tree();
+    make_tree();
+    for (i = 0; i < SLOP_MAX_UNITS + 6; i++) {
+        (void)snprintf(path, sizeof path, AVAILABLE "/many-%02d.conf", i);
+        write_text(path, "exec = /bin/many\n");
+    }
+    write_text(AVAILABLE "/same.conf", "exec = /bin/same\n");
+    link_unit("same");
+    (void)service_load(&table, AVAILABLE, ENABLED);
+    check(table.count == SLOP_MAX_UNITS && table.left_out == 7,
+          "no more units than the limit are read");
+    check(service_find(&table, "same") >= 0 && table.services[service_find(&table, "same")].enabled,
+          "an enabled unit is read first");
+    for (i = 0; i < SLOP_MAX_UNITS - 1; i++) {
+        (void)snprintf(name, sizeof name, "many-%02d", i);
+        if (service_find(&table, name) < 0)
+            break;
+    }
+    check(i == SLOP_MAX_UNITS - 1, "the others are read in the order of their names");
+    check(strstr(table.last_error, "7 are left out:") != NULL &&
+              strstr(table.last_error, " many-63") != NULL &&
+              strstr(table.last_error, " many-69") != NULL &&
+              strstr(table.last_error, " many-62") == NULL,
+          "the error names the units that are left out");
+    for (i = 0; i < SLOP_MAX_UNITS + 6; i++) {
+        (void)snprintf(path, sizeof path, AVAILABLE "/many-%02d.conf", i);
+        (void)unlink(path);
     }
 }
 
@@ -1506,6 +1598,8 @@ int main(void)
 {
     test_valid_units();
     test_disabled_and_invalid();
+    test_after_mistakes();
+    test_too_many_units();
     test_service_identity();
     test_interactive_console();
     test_tty_units();

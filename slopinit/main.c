@@ -232,8 +232,7 @@ static void shutdown_system(int command)
 static void log_load_errors(void)
 {
     if (table.errors != 0) {
-        slop_log("slopinit: %d service configuration error(s); last: %s\n",
-                 table.errors, table.last_error);
+        slop_log("slopinit: %d service configuration error(s)\n", table.errors);
     }
 }
 
@@ -286,7 +285,6 @@ int main(int argc, char **argv)
     }
 
     (void)service_load(&table, SERVICES_AVAILABLE, SERVICES_ENABLED);
-    log_load_errors();
     order_count = service_order(&table, order, SLOP_MAX_SERVICES);
     if (order_count < 0)
         order_count = 0;

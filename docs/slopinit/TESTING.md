@@ -32,7 +32,8 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
 - `make run-tests` boots Slopinux in QEMU with this build as PID 1; in Slopinux/slopinux
   `make run-test-sdk` runs the first of them. `tests/slopinit/boot.sl` checks the mounts, `slopinit-control-test` (the next
   item), a `notify` unit that says it is ready and one that does not, the restart after a failure,
-  `requires` and `after`, and that a stopped service has no process. `tests/slopinit/reboot.sl` sends the
+  `requires` and `after`, that a stopped service has no process, and the reason in the answers for wrong
+  files and failed starts, with the older `slopctl` of the SDK. `tests/slopinit/reboot.sl` sends the
   kept `REBOOT`, and the machine must restart. `run-test-ubsan` is `boot.sl` again with `slopinit-ubsan` as
   PID 1, where undefined behaviour ends in a kernel panic.
 - `boot-test-slopinit` and `run-test-ubsan` stop a service that writes 128 KiB
@@ -62,7 +63,7 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   understand these messages (D-266).
 
 - Stage 6 #8 adds readiness, reload and `enable --now` coverage. On the host,
-  `slopinit-test-run` (203 checks on 2026-12-25) parses `type = notify` and
+  `slopinit-test-run` parses `type = notify` and
   `ready_timeout` (default, explicit, duplicate, wrong-type and invalid values), checks
   `console = interactive` on notify, parses the display workstream's `tty` key
   (`tty1`/`tty63`/`ttyS0` valid; `tty0`, `tty64`, `ttyS4`, `ttyS00`, empty, duplicate

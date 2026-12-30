@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -64,6 +65,15 @@ int slop_valid_name(const char *name)
             return 0;
     }
     return 1;
+}
+
+const char *slop_exit_text(char text[SLOP_EXIT_TEXT_MAX], int status)
+{
+    if (WIFSIGNALED(status))
+        (void)snprintf(text, SLOP_EXIT_TEXT_MAX, "killed by signal %d", WTERMSIG(status));
+    else
+        (void)snprintf(text, SLOP_EXIT_TEXT_MAX, "status %d", WEXITSTATUS(status));
+    return text;
 }
 
 int slop_mkdir_p(const char *path)

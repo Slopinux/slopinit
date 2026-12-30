@@ -239,6 +239,17 @@ static void test_disabled_and_invalid(void)
     check(table.errors >= 6, "invalid units are reported");
     index = service_find(&table, "alpha");
     check(index >= 0 && table.services[index].enabled == 1, "alpha enabled");
+    check(index >= 0 && service_reason(&table.services[index])[0] == '\0',
+          "a valid unit has no reason");
+    index = service_find(&table, "bad");
+    check(index >= 0 && table.services[index].state == SERVICE_FAILED &&
+              strcmp(service_reason(&table.services[index]),
+                     AVAILABLE "/bad.conf:1: exec must be an absolute path") == 0,
+          "an invalid unit is failed and keeps its own error");
+    index = service_find(&table, "missing");
+    check(index >= 0 && strcmp(service_reason(&table.services[index]),
+                               "missing: requires refers to unknown service 'nowhere'") == 0,
+          "so does a unit with an unknown requirement");
     index = service_find(&table, "gamma");
     check(index >= 0 && table.services[index].enabled == 0, "gamma disabled");
     index = service_find(&table, "bad");
@@ -259,6 +270,15 @@ static void test_disabled_and_invalid(void)
     index = service_find(&table, "bad-console");
     check(index >= 0 && table.services[index].config_error == 1,
           "an unknown console value is invalid");
+
+    /* The reason is a field of a line in the control protocol. */
+    clear_tree();
+    make_tree();
+    write_text(AVAILABLE "/bad.conf", "a\tb\033c = 1\n");
+    (void)service_load(&table, AVAILABLE, ENABLED);
+    check(table.count == 1 && strcmp(service_reason(&table.services[0]),
+                                     AVAILABLE "/bad.conf:1: unknown key 'a?b?c'") == 0,
+          "control characters of a file do not get into the reason");
 
     /* A broken enabled link must not enable the unit. */
     clear_tree();

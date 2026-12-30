@@ -16,6 +16,7 @@
 #define SLOP_ACCOUNT_MAX 257
 #define SLOP_ID_PATH_MAX 512
 #define SLOP_TTY_MAX 8
+#define SLOP_REASON_MAX (SLOP_PATH_MAX + 128)
 
 enum service_type {
     SERVICE_SIMPLE,
@@ -87,6 +88,7 @@ struct service {
     int requires_count;
     int enabled;
     int config_error;
+    char problem[SLOP_REASON_MAX]; /* what is wrong in its file, or empty */
     int cycle;
     int console;            /* SERVICE_CONSOLE_NO, _YES or _INTERACTIVE */
     char tty[SLOP_TTY_MAX]; /* "ttyN" for console = interactive, or empty */
@@ -94,6 +96,7 @@ struct service {
     enum service_state state;
     pid_t pid;
     int exit_status;
+    char failure[SLOP_REASON_MAX]; /* why the last start or run failed, or empty */
     int manual_stop;
     int stop_failed;        /* a stop that must leave the unit failed (notify timeout) */
     int notify_fd;          /* listening readiness socket, -1 when not waiting */
@@ -114,15 +117,26 @@ struct service {
 struct service_table {
     struct service services[SLOP_MAX_SERVICES];
     int count;
-    char last_error[SLOP_PATH_MAX + 128];
+    char last_error[SLOP_REASON_MAX];
     int errors;
+    int quiet;              /* do not log the errors: they have been logged already */
 };
 
 /* Load available units and mark those linked from the enabled directory. Returns
- * the number of units, or -1 when a directory itself cannot be read. Per-unit errors
- * are counted in table->errors and the last one is in table->last_error. */
+ * the number of units, or -1 when a directory itself cannot be read. Every error is logged
+ * and counted in table->errors; the last one is in table->last_error, and the first one of a
+ * unit in its problem. */
 int service_load(struct service_table *table, const char *available,
                  const char *enabled);
+
+/* Keep why a start or a run failed, for slopctl; _log_ also logs it with the unit's name. */
+void service_note_failure(struct service *svc, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+void service_log_failure(struct service *svc, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+
+/* Why the unit does not run or cannot be started, or an empty string. */
+const char *service_reason(const struct service *svc);
 
 int service_find(const struct service_table *table, const char *name);
 

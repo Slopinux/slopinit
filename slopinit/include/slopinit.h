@@ -31,8 +31,9 @@
  *   <name> <state> enabled|disabled <pid> <description>
  * of STATUS:
  *   name=, state=, enabled=yes|no, pid=, exit=, description=
+ *   and reason=, if there is one: why the unit failed or what is wrong in its file
  * and of RELOAD, separated by a tab, one for each unit:
- *   <name> started|stopped|restarted|unchanged|failed
+ *   <name> started|stopped|restarted|unchanged|failed [<reason>]
  * pid is 0 for a unit that does not run, and exit is a wait status. state is stopped,
  * starting, running, exited, failed, restarting or stopping.
  *

@@ -386,3 +386,16 @@ without dispatching more control requests or starting new services.
   `EVIOCSMASK` it asks for the power key alone, so PID 1 does not see what is typed.
 - **Limits:** no login is needed, as with the switch of the machine. While a program grabs a keyboard, as the desktop
   does, the power key of that keyboard does nothing. The button still works.
+
+## slopinit-003 — A reason for each unit that does not work
+
+- **Date:** 2026-12-30 · **Status:** implemented.
+- **Problem:** `slopctl` said only "cannot start NAME", and the journal had only the last of several errors.
+- **Choice:** each unit keeps two texts: what is wrong in its file, and why its last start or run failed. Every
+  error is logged. `START`, `RESTART` and `ENABLE NOW` add the text to `ERR`, `STATUS` has a last line
+  `reason=`, and a line of `RELOAD` a third field. Control characters become `?`.
+- **Compatibility:** nothing else in the answers changes, `exit=` stays a wait status. An older `slopctl` prints the new
+  parts as they are, and a newer one gets none from an older slopinit.
+- **`RELOAD`:** a unit that is enabled and has a wrong file is `failed`. If it is disabled, the reason stands
+  behind `unchanged`, because nothing that should run is affected.
+- **Changed:** `START` of a `oneshot` that ends with an error is now `ERR`. Before, it was `OK`.

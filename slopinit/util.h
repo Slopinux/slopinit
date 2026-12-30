@@ -17,6 +17,10 @@ int slop_parse_uint(const char *text, unsigned int *value);
 /* Service names are 1..63 bytes of [A-Za-z0-9_-]. */
 int slop_valid_name(const char *name);
 
+/* A wait status in words: "status 3" or "killed by signal 9". */
+#define SLOP_EXIT_TEXT_MAX 32
+const char *slop_exit_text(char text[SLOP_EXIT_TEXT_MAX], int status);
+
 /* Create an absolute directory path and its parents; EEXIST is success. */
 int slop_mkdir_p(const char *path);
 

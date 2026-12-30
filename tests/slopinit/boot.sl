@@ -130,3 +130,33 @@ pid=$(slopctl status now-unit | grep -F pid= | cut -d = -f 2)
 slopctl stop now-unit
 state now-unit stopped
 [ ! -d "/proc/$pid" ] || fail "the process $pid of now-unit is still there"
+
+# What is wrong with a service, in the words of slopinit: the answers to START, STATUS and RELOAD.
+refused() {
+    if said=$(slopctl start "$1" 2>&1); then
+        fail "$1 was started"
+    fi
+    [ "$said" = "slopctl: cannot start $1: $2" ] || fail "start $1 says '$said'"
+    slopctl status "$1" | grep -q -F "reason=$2" || fail "the reason of $1: $(slopctl status "$1")"
+}
+printf 'exec = /bin/true\nrestrat = no\n' >"$units/typo.conf"
+printf 'exec = /bin/true\ntype = simpel\n' >"$units/type.conf"
+printf 'exec = /bin/true\nrequires = nowhere\n' >"$units/needs.conf"
+printf 'exec = /bin/slopsh\narg = -c\narg = exit 3\ntype = oneshot\n' >"$units/three.conf"
+printf 'exec = /bin/true\nrequires = three\nafter = three\n' >"$units/after-three.conf"
+printf 'exec = /bin/nothing-here\ntype = oneshot\n' >"$units/absent.conf"
+printf 'exec = /bin/sleep\narg = 60\ntype = oneshot\nstart_timeout = 1\n' >"$units/slow.conf"
+slopctl reload >/tmp/reload || fail "reload with wrong files that are not enabled: $(cat /tmp/reload)"
+grep -q -F "typo	unchanged	$units/typo.conf:2: unknown key 'restrat'" /tmp/reload ||
+    fail "reload does not say what is wrong: $(cat /tmp/reload)"
+refused typo "$units/typo.conf:2: unknown key 'restrat'"
+refused type "$units/type.conf:2: type must be simple, oneshot or notify"
+refused needs "needs: requires refers to unknown service 'nowhere'"
+refused three "ended with status 3"
+refused after-three "the required unit 'three' cannot be started: ended with status 3"
+refused absent "/bin/nothing-here: status 127, maybe because it could not be started"
+refused slow "start timed out after 1000 ms, killed"
+state typo failed
+if slopctl status now-unit | grep -q -F reason=; then
+    fail "a reason although nothing is wrong: $(slopctl status now-unit)"
+fi

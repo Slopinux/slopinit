@@ -24,7 +24,11 @@
 #include "util.h"
 
 #define CONTROL_CLIENTS 8
-#define RESPONSE_MAX 16384
+/* The largest answer is that of RELOAD: a line with a reason for each of SLOP_RELOAD_MAX units. slopctl
+ * reads at most 65535 bytes. */
+#define RESPONSE_MAX 65535
+_Static_assert(SLOP_RELOAD_MAX * (SLOP_NAME_MAX + 12 + SLOP_REASON_MAX) + 8 <= RESPONSE_MAX,
+               "every answer to RELOAD fits");
 #define SERVICES_AVAILABLE "/etc/slop/services/available"
 #define SERVICES_ENABLED "/etc/slop/services/enabled"
 
@@ -55,6 +59,15 @@ static int out_printf(char *out, size_t cap, size_t *used, const char *format, .
         return -1;
     *used += (size_t)n;
     return 0;
+}
+
+static void refuse_start(char *out, size_t cap, size_t *used, const char *verb,
+                         const struct service *svc)
+{
+    const char *reason = service_reason(svc);
+
+    (void)out_printf(out, cap, used, "ERR cannot %s %s%s%s\n", verb, svc->name,
+                     reason[0] != '\0' ? ": " : "", reason);
 }
 
 int control_init(void)
@@ -170,7 +183,7 @@ static int enable_unit(struct service_table *table, const char *name, int now,
     }
     table->services[index].enabled = 1;
     if (now && supervise_start_unit(table, index, 1) != 0) {
-        (void)out_printf(out, cap, used, "ERR cannot start %s\n", name);
+        refuse_start(out, cap, used, "start", &table->services[index]);
         return -1;
     }
     (void)out_printf(out, cap, used, "OK\n");
@@ -207,6 +220,7 @@ static void carry_runtime(struct service *dst, const struct service *src)
     dst->state = src->state;
     dst->pid = src->pid;
     dst->exit_status = src->exit_status;
+    memcpy(dst->failure, src->failure, sizeof dst->failure);
     dst->manual_stop = src->manual_stop;
     dst->stop_failed = src->stop_failed;
     dst->notify_fd = src->notify_fd;
@@ -303,6 +317,7 @@ static int reload_apply(struct control_context *context,
 
     for (i = 0; i < final_table.count; i++)
         service_build_argv(&final_table.services[i]);
+    final_table.quiet = 1;
     *table = final_table;
     {
         int ordered = service_order(table, order, SLOP_MAX_SERVICES);
@@ -335,8 +350,7 @@ static int reload_apply(struct control_context *context,
         if (blocked) {
             entry->failed = 1;
             svc->state = SERVICE_FAILED;
-            slop_log("slopinit: reload: %s: a required unit is not running\n",
-                     svc->name);
+            service_log_failure(svc, "required unit '%s' is not running", svc->requires[j]);
             continue;
         }
         svc->restart_attempts = 0;
@@ -396,11 +410,10 @@ static void handle_reload(struct control_context *context, const char *name,
         return;
     }
     (void)service_order(&fresh_table, fresh_order, SLOP_MAX_SERVICES);
-    /* As at boot, configuration errors go to the console and journal: a unit whose
-     * user or group cannot be resolved names the reason, e.g. FILE:LINE (D-077). */
+    /* service_load and service_order have logged each of them. */
     if (fresh_table.errors != 0)
-        slop_log("slopinit: reload: %d service configuration error(s); last: %s\n",
-                 fresh_table.errors, fresh_table.last_error);
+        slop_log("slopinit: reload: %d service configuration error(s)\n",
+                 fresh_table.errors);
     (void)reload_keep_running_groups(&fresh_table, context->table, name,
                                      log_kept_group_snapshot, NULL);
     memset(&plan, 0, sizeof plan);
@@ -427,9 +440,22 @@ static void handle_reload(struct control_context *context, const char *name,
         }
     }
     (void)out_printf(out, cap, used, "OK\n");
-    for (i = 0; i < plan.count; i++)
-        (void)out_printf(out, cap, used, "%s\t%s\n", plan.entries[i].name,
-                         reload_result_name(&plan.entries[i]));
+    for (i = 0; i < plan.count; i++) {
+        struct reload_entry *entry = &plan.entries[i];
+        int index = service_find(context->table, entry->name);
+        const char *reason = "";
+
+        if (index >= 0) {
+            const struct service *svc = &context->table->services[index];
+
+            /* A file with an error matters only if the unit is wanted; else it is just told. */
+            if (svc->enabled && svc->config_error)
+                entry->failed = 1;
+            reason = entry->failed ? service_reason(svc) : svc->problem;
+        }
+        (void)out_printf(out, cap, used, "%s\t%s%s%s\n", entry->name,
+                         reload_result_name(entry), reason[0] != '\0' ? "\t" : "", reason);
+    }
     (void)out_printf(out, cap, used, "END\n");
 }
 
@@ -515,15 +541,18 @@ static void handle_command(struct control_context *context, char *line, char *ou
 
         (void)out_printf(out, cap, used,
                          "OK\nname=%s\nstate=%s\nenabled=%s\npid=%d\nexit=%d\n"
-                         "description=%s\nEND\n",
+                         "description=%s\n",
                          svc->name, service_state_name(svc->state),
                          svc->enabled ? "yes" : "no", (int)svc->pid,
                          svc->exit_status, svc->description);
+        if (service_reason(svc)[0] != '\0')
+            (void)out_printf(out, cap, used, "reason=%s\n", service_reason(svc));
+        (void)out_printf(out, cap, used, "END\n");
         return;
     }
     if (strcmp(command, "START") == 0) {
         if (supervise_start_unit(table, index, 1) != 0)
-            (void)out_printf(out, cap, used, "ERR cannot start %s\n", name);
+            refuse_start(out, cap, used, "start", &table->services[index]);
         else
             (void)out_printf(out, cap, used, "OK\n");
         return;
@@ -538,7 +567,7 @@ static void handle_command(struct control_context *context, char *line, char *ou
     if (strcmp(command, "RESTART") == 0) {
         if (supervise_stop_unit(table, index) != 0 ||
             supervise_start_unit(table, index, 1) != 0)
-            (void)out_printf(out, cap, used, "ERR cannot restart %s\n", name);
+            refuse_start(out, cap, used, "restart", &table->services[index]);
         else
             (void)out_printf(out, cap, used, "OK\n");
         return;
@@ -561,7 +590,7 @@ static void handle_command(struct control_context *context, char *line, char *ou
 static void process_client(struct control_context *context, int slot)
 {
     struct control_client *client = &clients[slot];
-    char response[RESPONSE_MAX];
+    static char response[RESPONSE_MAX];
     size_t used = 0;
     int flags;
 

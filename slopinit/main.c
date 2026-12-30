@@ -71,9 +71,9 @@ static void setup_console(void)
             errno != EEXIST)
             slop_log("slopinit: mknod /dev/console failed: errno %d\n", errno);
     }
-    fd = open("/dev/console", O_RDWR | O_NOCTTY);
+    fd = open("/dev/console", O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0)
-        fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY);
+        fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         slop_log("slopinit: no console: errno %d\n", errno);
         return;
@@ -209,6 +209,8 @@ static void shutdown_system(int command)
     shutting_down = 1;
     slop_log("slopinit: %s: stopping services\n",
              command == 2 ? "reboot" : "poweroff");
+    /* Send the request and the reason while the journal is still running. */
+    logfwd_flush();
     supervise_stop_all(&table, order, order_count);
     control_close();
     for (i = 0; i < sizeof mount_points / sizeof mount_points[0]; i++) {

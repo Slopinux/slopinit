@@ -183,6 +183,14 @@ During each stop wait, poll the service output pipes instead of sleeping.
 The bounded reads let SIGTERM handlers finish logging before saving data
 without dispatching more control requests or starting new services.
 
+Ctrl-S can stop the primary tty while PID 1 is writing to it. Use a
+non-blocking console for PID 1, including its early boot messages, with
+one 500 ms wait budget shared by its own messages and service output
+during a burst. Once that budget runs out, omit console output that
+would block. Keep forwarding to the journal and attempt a non-blocking
+flush before stopping the logger. Interactive services and rescue still
+open their own blocking tty descriptors.
+
 ## D-052 — Service readiness, reload reconciliation and required-unit failure policy
 
 - **Date:** 2026-12-05 · **Status:** implemented (Stage 6 #8).

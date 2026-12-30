@@ -6,14 +6,17 @@
  *        slopinit-control-test ready     as a unit with type = notify: say that it is ready, and stay
  *        slopinit-control-test reboot    the kept REBOOT, and wait for the end
  */
-#include <signal.h>
+#include <errno.h>
 #include <fcntl.h>
-#include <sys/signalfd.h>
+#include <signal.h>
+#include <slopio.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -91,10 +94,71 @@ static int stop_output(void)
     return fd < 0 || close(fd) != 0;
 }
 
+/* QEMU sends Ctrl-S to tty1. The script redirects stderr to ttyS0 so
+ * passing the test never requires Ctrl-Q or a working primary console. */
+static int frozen_console(void)
+{
+    int console = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+    struct termios mode;
+    struct signalfd_siginfo info;
+    sigset_t set;
+    char answer[512];
+    int fd = -1;
+    int result = 1;
+
+    if (console < 0)
+        return 1;
+    if (tcgetattr(console, &mode) != 0)
+        goto out;
+    mode.c_iflag |= IXON;
+    mode.c_cc[VSTOP] = 19;
+    if (tcsetattr(console, TCSANOW, &mode) != 0 ||
+        sigemptyset(&set) != 0 || sigaddset(&set, SIGTERM) != 0 ||
+        sigprocmask(SIG_BLOCK, &set, NULL) != 0)
+        goto out;
+    fd = signalfd(-1, &set, SFD_CLOEXEC);
+    if (fd < 0 || write(console, ".", 1) != 1 || slop_write_all(2, "tty-ready\n", 10) != 0)
+        goto out;
+    /* A transient EAGAIN from another writer is not evidence of Ctrl-S. */
+    for (int blocked = 0; blocked < 3;) {
+        struct timespec delay = { 0, 20000000 };
+        ssize_t n = write(console, ".", 1);
+        if (n == 1)
+            blocked = 0;
+        else if (n < 0 && errno == EAGAIN)
+            blocked++;
+        else
+            goto out;
+        if (nanosleep(&delay, NULL) != 0)
+            goto out;
+    }
+    if (slop_write_all(2, "tty-frozen\n", 11) != 0)
+        goto out;
+    for (int i = 0; i < 32; i++) {
+        if (slop_write_all(1, "service output\n", 15) != 0)
+            goto out;
+    }
+    if (control_request("STATUS test\n", answer, sizeof answer) != 0 ||
+        strstr(answer, "state=running\n") == NULL ||
+        slop_write_all(2, "control-ok\n", 11) != 0 ||
+        read(fd, &info, sizeof info) != (ssize_t)sizeof info || info.ssi_signo != SIGTERM ||
+        write(console, ".", 1) != -1 || errno != EAGAIN)
+        goto out;
+    result = slop_write_all(2, "term-frozen\n", 12) != 0;
+out:
+    if (fd >= 0 && close(fd) != 0)
+        result = 1;
+    if (close(console) != 0)
+        result = 1;
+    return result;
+}
+
 int main(int argc, char **argv)
 {
     char answer[64];
 
+    if (argc == 2 && strcmp(argv[1], "frozen") == 0)
+        return frozen_console();
     if (argc == 2 && strcmp(argv[1], "stop-output") == 0)
         return stop_output();
     if (argc == 2 && strcmp(argv[1], "queue-reboot") == 0) {

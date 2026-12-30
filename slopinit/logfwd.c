@@ -6,7 +6,6 @@
  */
 
 #include <errno.h>
-#include <slopio.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -407,6 +406,6 @@ void slop_log(const char *format, ...)
         return;
     if ((size_t)n >= sizeof message)
         n = (int)sizeof message - 1;
-    (void)slop_write_all(1, message, (size_t)n);
+    slop_console_write(message, (size_t)n);
     logfwd_record("slopinit", (int)getpid(), "out", message, (size_t)n);
 }

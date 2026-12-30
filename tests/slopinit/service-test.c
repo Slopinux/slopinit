@@ -1367,6 +1367,7 @@ static void test_kept_identity(const char *user, uid_t uid, const char *problem)
     svc = &tables[0].services[0];
     (void)snprintf(svc->user, sizeof svc->user, "%s", user);
     svc->uid = uid;
+    svc->enabled = 0; /* It was started by hand, and is enabled at the first reload. */
     write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\nrestrat = no\nuser = root\n");
     (void)snprintf(expected, sizeof expected, "%s/keep.conf:2: unknown key 'restrat'; "
                    "the old definition stays in force%s", AVAILABLE, problem);

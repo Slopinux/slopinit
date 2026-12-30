@@ -225,3 +225,20 @@ slopctl stop good
 [ "$(grep -c run /tmp/good)" -ge 5 ] || fail "good runs lengthen the pause: $(grep -c run /tmp/good) in 14 s"
 [ "$(grep -c run /tmp/quick)" -le 10 ] || fail "$(grep -c run /tmp/quick) starts in 14 s"
 [ "$(grep -c run /tmp/quick)" -ge 5 ] || fail "only $(grep -c run /tmp/quick) starts in 14 s"
+
+# A restart also starts again what it stopped because it requires the service, and nothing else.
+printf 'exec = /bin/sleep\narg = 3600\nstop_timeout = 1\n' >"$units/low.conf"
+printf 'exec = /bin/sleep\narg = 3600\nstop_timeout = 1\nrequires = low\n' >"$units/middle.conf"
+printf 'exec = /bin/sleep\narg = 3600\nstop_timeout = 1\nrequires = middle\n' >"$units/high.conf"
+printf 'exec = /bin/sleep\narg = 3600\nstop_timeout = 1\nrequires = low\n' >"$units/idle.conf"
+slopctl reload >/tmp/reload
+slopctl start high
+high=$(slopctl status high | grep -F pid=)
+slopctl restart low || fail "restart low"
+state low running
+state middle running
+state high running
+state idle stopped
+[ "$(slopctl status high | grep -F pid=)" != "$high" ] || fail "high kept its process without what it requires"
+slopctl stop low
+state high stopped

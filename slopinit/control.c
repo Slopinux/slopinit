@@ -585,9 +585,9 @@ static void handle_command(struct control_context *context, char *line, char *ou
         return;
     }
     if (strcmp(command, "RESTART") == 0) {
-        if (supervise_stop_unit(table, index) != 0 ||
-            supervise_start_unit(table, index, 1) != 0)
-            refuse_start(out, cap, used, "restart", &table->services[index]);
+        if (supervise_restart_unit(table, index, context->order, *context->order_count,
+                                   &i) != 0)
+            refuse_start(out, cap, used, "restart", &table->services[i]);
         else
             (void)out_printf(out, cap, used, "OK\n");
         return;

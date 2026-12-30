@@ -18,6 +18,8 @@
  *   LIST
  *   STATUS NAME
  *   START NAME | STOP NAME | RESTART NAME
+ *                            STOP and RESTART also stop what requires the unit, and RESTART
+ *                            starts it again
  *   ENABLE NAME [NOW]        NOW starts the unit too
  *   DISABLE NAME
  *   RELOAD [NAME]            reads the unit files again

@@ -1363,6 +1363,35 @@ int supervise_stop_unit(struct service_table *table, int index)
     return supervise_stop(table, &table->services[index]);
 }
 
+int supervise_restart_unit(struct service_table *table, int index, const int *order,
+                           int count, int *failed)
+{
+    unsigned char active[SLOP_MAX_SERVICES];
+    int result = 0;
+    int i;
+
+    *failed = index;
+    if (index < 0 || index >= table->count)
+        return -1;
+    for (i = 0; i < table->count; i++)
+        active[i] = (unsigned char)service_is_active(&table->services[i]);
+    if (supervise_stop_unit(table, index) != 0 || supervise_start_unit(table, index, 1) != 0)
+        return -1;
+    for (i = 0; i < count; i++) {
+        int unit = order[i];
+
+        /* Whatever else ended in the meantime was not stopped by this. */
+        if (!active[unit] || service_is_active(&table->services[unit]) ||
+            !table->services[unit].manual_stop)
+            continue;
+        if (supervise_start_unit(table, unit, 1) != 0) {
+            *failed = unit;
+            result = -1;
+        }
+    }
+    return result;
+}
+
 void supervise_stop_all(struct service_table *table, const int *order, int count)
 {
     int i;

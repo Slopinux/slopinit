@@ -208,7 +208,7 @@ int reload_plan_all(const struct service_table *old,
     for (i = 0; i < old->count; i++) {
         const struct service *svc = &old->services[i];
 
-        if (service_find(fresh, svc->name) >= 0)
+        if (svc->rescue || service_find(fresh, svc->name) >= 0)
             continue;
         if (add_entry(plan, svc->name,
                       service_is_active(svc) ? RELOAD_STOP : RELOAD_REMOVED) != 0)

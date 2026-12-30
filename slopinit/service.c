@@ -21,6 +21,9 @@
 #include "util.h"
 
 #define WARNING "warning: "
+/* A login that ends too soon and with an error so many times in a row does not work. Less would also
+ * count somebody who only closes a root console again and again. */
+#define LOGIN_TRIES 8U
 
 /* A reason is one field of a line in the control protocol, but a service file can hold any byte. */
 static void clean_reason(char *reason)
@@ -597,6 +600,14 @@ void service_build_argv(struct service *svc)
     svc->argv[svc->arg_count + 1] = NULL;
 }
 
+struct service *service_add(struct service_table *table, const char *name)
+{
+    struct service *svc = &table->services[table->count++];
+
+    init_service(svc, name);
+    return svc;
+}
+
 static int add_unit(struct service_table *table, const char *name,
                     const char *path)
 {
@@ -606,8 +617,7 @@ static int add_unit(struct service_table *table, const char *name,
         set_error(table, NULL, "%s: duplicate service name", path);
         return -1;
     }
-    svc = &table->services[table->count++];
-    init_service(svc, name);
+    svc = service_add(table, name);
     return parse_unit(svc, path, table);
 }
 
@@ -986,6 +996,29 @@ int service_order(struct service_table *table, int *order, int max)
 int service_is_broken(const struct service *svc)
 {
     return svc->config_error || svc->cycle || svc->identity_error;
+}
+
+int service_login_lost(const struct service_table *table)
+{
+    int lost = table->errors != 0;
+    int units = 0;
+    int i;
+
+    for (i = 0; i < table->count; i++) {
+        const struct service *svc = &table->services[i];
+
+        if (svc->rescue)
+            continue;
+        units++;
+        if (!svc->enabled || svc->console != SERVICE_CONSOLE_INTERACTIVE)
+            continue;
+        if (!service_is_broken(svc) && svc->state != SERVICE_FAILED &&
+            !(svc->state == SERVICE_RESTARTING && svc->exit_status != 0 &&
+              svc->restart_attempts >= LOGIN_TRIES))
+            return 0;
+        lost = 1;
+    }
+    return lost || units == 0;
 }
 
 int service_is_active(const struct service *svc)

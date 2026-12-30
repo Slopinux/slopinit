@@ -427,6 +427,14 @@ without dispatching more control requests or starting new services.
 - **A `oneshot` with `start_timeout = 0`** may still run for as long as it likes, but its start holds everything else up
   for only 30 s. Then the boot goes on. Units that require it wait, and start when it has ended well. `slopctl start`
   returns after the same 30 s, and the unit is `starting`. This changes D-019 and D-061.
+- **The rescue login:** if no enabled interactive service works and the service files are to blame, slopinit starts
+  `/bin/login root` on each console of the kernel, as a service `rescue-login-TTY`. A login service does not work if it is
+  broken, has failed, or has ended with an error within 2 s eight times in a row. A login service that works again takes its terminal back,
+  which ends the rescue login there. A system without any interactive service and without errors gets none.
+- **Why it asks for a password:** the shell of `slop.rescue` (D-077) asks for none, because whoever can change
+  the kernel command line has the machine anyway. The rescue login comes by itself, so without a password a
+  mistake in a file would give everybody at the keyboard a root shell. It cannot help if root has no usable password or the account
+  files are damaged: then `slop.rescue` or the Live medium is needed.
 
 ## slopinit-006 — The pause before a restart
 

@@ -422,6 +422,7 @@ int main(int argc, char **argv)
             if (shutdown_request != 0)
                 shutdown_system(shutdown_request);
         }
+        rescue_login_check(&table, order, &order_count);
         supervise_reap(&table, shutting_down);
         supervise_timers(&table, shutting_down);
         logfwd_flush();

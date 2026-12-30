@@ -287,6 +287,12 @@ static int reload_apply(struct control_context *context,
                 entry->action == RELOAD_UNCHANGED)
                 carry_runtime(dst, &table->services[old_index]);
         }
+        /* The rescue login has no file. It may be the session that asks for this reload. */
+        for (i = 0; i < table->count; i++) {
+            if (table->services[i].rescue && service_is_active(&table->services[i]) &&
+                service_find(&final_table, table->services[i].name) < 0)
+                final_table.services[final_table.count++] = table->services[i];
+        }
         final_table.errors = fresh->errors;
         (void)snprintf(final_table.last_error, sizeof final_table.last_error,
                        "%s", fresh->last_error);

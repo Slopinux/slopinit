@@ -6,8 +6,9 @@
 
 #include "util.h"
 
-#define SLOP_MAX_SERVICES 64
-#define SLOP_MAX_UNITS SLOP_MAX_SERVICES /* service files that are read */
+#define SLOP_MAX_UNITS 64                       /* service files that are read */
+#define SLOP_RESCUE_LOGINS 2                    /* services of slopinit itself (rescue.c) */
+#define SLOP_MAX_SERVICES (SLOP_MAX_UNITS + SLOP_RESCUE_LOGINS)
 #define SLOP_NAME_MAX 64
 #define SLOP_PATH_MAX 256
 #define SLOP_ARG_MAX 32
@@ -88,6 +89,7 @@ struct service {
     char requires[SLOP_DEP_MAX][SLOP_NAME_MAX];
     int requires_count;
     int enabled;
+    int rescue;             /* a login that slopinit added itself, without a file (rescue.c) */
     int config_error;
     char problem[SLOP_REASON_MAX]; /* what is wrong in its file, or empty; with
                                     * "warning: " it can be started all the same */
@@ -145,6 +147,15 @@ void service_log_failure(struct service *svc, const char *format, ...)
 const char *service_reason(const struct service *svc);
 
 int service_find(const struct service_table *table, const char *name);
+
+/* Put a unit with the default values behind the others; the caller has made sure of the place. */
+struct service *service_add(struct service_table *table, const char *name);
+
+/* True when nobody can log in or use a console because of mistakes in the service files: of the
+ * enabled interactive units none runs or was stopped on purpose, and at least one is broken, has failed
+ * or ends again and again. A system without such a unit is meant to have none, unless there are errors in the
+ * files or no files at all. */
+int service_login_lost(const struct service_table *table);
 
 /* Topological order over after/requires. `after` is only an order: an unknown name in it is a warning,
  * and so is a cycle that has an `after`, which is then ignored. Units in a cycle of `requires` are

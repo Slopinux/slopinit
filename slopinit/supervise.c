@@ -887,6 +887,20 @@ static int wait_oneshot_child(struct service_table *table, struct service *svc)
     return svc->state == SERVICE_EXITED ? 0 : -1;
 }
 
+/* A terminal can belong to only one session. So a service that wants it back ends the rescue login there. */
+static void free_terminal(struct service_table *table, const struct service *svc)
+{
+    int i;
+
+    for (i = 0; i < table->count; i++) {
+        struct service *login = &table->services[i];
+
+        if (login->rescue && login->pid > 0 &&
+            (!login->has_tty || !svc->has_tty || strcmp(login->tty, svc->tty) == 0))
+            (void)supervise_stop(table, login);
+    }
+}
+
 int supervise_start(struct service_table *table, struct service *svc,
                     int wait_ready)
 {
@@ -908,6 +922,8 @@ int supervise_start(struct service_table *table, struct service *svc,
         supervise_fail_dependents(table, svc->name);
         return -1;
     }
+    if (interactive && !svc->rescue)
+        free_terminal(table, svc);
     if (!interactive) {
         if (make_pipe(out) != 0) {
             svc->state = SERVICE_FAILED;

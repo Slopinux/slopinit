@@ -198,7 +198,62 @@ def endless_oneshot():
         vm.until("[c-needs] chain-runs", at)
 
 
-CASES = [power_button, power_key, power_button_in_waits, endless_oneshot]
+# Stands for the login of slopuser, which the SDK's image does not have. The real one asks for the password.
+LOGIN = """#!/bin/slopsh
+echo "login-of $1"
+trap '' TERM
+while read -r line; do eval "$line"; done
+"""
+NO_LOGIN = "slopinit: no login service works"
+
+
+def getty(command, more=""):
+    return ("exec = /bin/slopsh\narg = -c\n"
+            f"arg = {command}\nrestart = always\nrestart_delay = 0\nconsole = interactive\nstop_timeout = 1\n{more}")
+
+
+def rescue_login():
+    """If the files of all logins are wrong, root can log in and repair them."""
+    unit = f"{SERVICES}/available/getty.conf"
+    with Machine({unit: getty("echo getty-runs; sleep 600", "restrat = no\n"), "bin/login": LOGIN}) as vm:
+        vm.until(NO_LOGIN)
+        vm.until("login-of root")
+        vm.type("slopctl reload; slopctl list")
+        at = vm.until("rescue-login-ttyS0\trunning\tenabled")
+        vm.type(f"grep -v -F restrat /{unit} >/tmp/new; cat /tmp/new >/{unit}; slopctl reload")
+        at = vm.until("getty-runs", at)
+        vm.type("echo still-$((40 + 2))")
+        vm.quiet(4)
+        check(b"still-42" not in vm.log, "the rescue login still reads from the terminal")
+        check(b"login-of" not in vm.log[at:], "the rescue login comes back beside the real one")
+
+
+def rescue_login_program():
+    """So it is if the program of the login ends again and again, but not before some tries."""
+    with Machine({f"{SERVICES}/available/getty.conf": getty("echo getty-fails; exit 1"),
+                  "bin/login": LOGIN}) as vm:
+        at = vm.until(NO_LOGIN)
+        check(vm.log.count(b"getty-fails") == 8, f"{vm.log.count(b'getty-fails')} tries")
+        vm.until("login-of root")
+        vm.quiet(3)
+        check(b"getty-fails" not in vm.log[at:], "the broken login takes the terminal again")
+
+
+def no_rescue_login():
+    """No rescue login beside a login that works, or in a system that is meant to have none."""
+    wrong = {f"{SERVICES}/available/wrong.conf": getty("true", "restrat = no\n"), "bin/login": LOGIN}
+    with Machine({f"{SERVICES}/available/getty.conf": getty("echo getty-runs; sleep 600"), **wrong}) as vm:
+        vm.until("getty-runs")
+        vm.quiet(2)
+        check(NO_LOGIN.encode() not in vm.log, "a rescue login beside one that works")
+    with Machine({"bin/login": LOGIN}) as vm:
+        vm.until("script-runs")
+        vm.quiet(2)
+        check(NO_LOGIN.encode() not in vm.log, "a rescue login although none is configured")
+
+
+CASES = [power_button, power_key, power_button_in_waits, endless_oneshot, rescue_login, rescue_login_program,
+         no_rescue_login]
 
 
 if __name__ == "__main__":

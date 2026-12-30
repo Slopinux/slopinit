@@ -187,15 +187,91 @@ def endless_oneshot():
                                                "type = oneshot\nstart_timeout = 0\n"),
             f"{available}/b-needs.conf": unit("echo needs-runs; sleep 600", "requires = a-backup\n"),
             f"{available}/c-needs.conf": unit("echo chain-runs; sleep 600", "requires = b-needs\n"),
+            f"{available}/d-disabled.conf": unit("echo disabled-runs; sleep 600", "requires = a-backup\n"),
+            f"{available}/e-unlinked.conf": unit("echo unlinked-runs; sleep 600", "requires = a-backup\n"),
+            f"{available}/f-off.conf": unit("echo off-runs; sleep 600", "requires = a-backup\n"),
             f"{available}/test.conf": "exec = /bin/slopsh\narg = /test\nafter = logger a-backup\n",
-            "test": "slopctl list\nsleep 2\n>/tmp/end\nsleep 600\n"}) as vm:
+            # Two are disabled while they wait, one of them without slopctl, and one without a reload after it.
+            "test": "slopctl list\nsleep 2\nslopctl disable d-disabled\nrm /etc/slop/services/enabled/e-unlinked.conf\n"
+                    "slopctl reload\nslopctl status d-disabled\nslopctl status e-unlinked\n"
+                    "slopctl disable f-off\nslopctl status f-off\n>/tmp/end\nsleep 6\nslopctl list\n"
+                    "slopctl start e-unlinked\nsleep 600\n"}) as vm:
         at = vm.until("a-backup: still running after 30000 ms, going on without it")
         vm.until("a-backup\tstarting\tenabled")
         vm.until("b-needs\tstopped\tenabled")
         check(b"needs-runs" not in vm.log, "a unit does not wait for what it requires")
         vm.until("slopinit: a-backup exited", at)
         vm.until("[b-needs] needs-runs", at)
-        vm.until("[c-needs] chain-runs", at)
+        at = vm.until("[c-needs] chain-runs", at)
+        for name in ("d-disabled", "e-unlinked", "f-off"):
+            at = vm.until(f"{name}\tstopped\tdisabled\t0", at)
+        check(vm.log.count(b"reason=") == 0, "a disabled unit still waits")
+        for what in (b"disabled-runs", b"unlinked-runs", b"off-runs"):
+            check(what not in vm.log, f"a disabled unit was started: {what}")
+        vm.until("[e-unlinked] unlinked-runs", at)
+
+
+def kept_identity():
+    """A service with a wrong file goes on, but starts again only with an account that is still right."""
+    def unit(user):
+        return f"exec = /bin/sleep\narg = 3600\nstop_timeout = 1\nuser = {user}\n"
+    available = f"{SERVICES}/available"
+    script = """show() { echo "== $1"; slopctl status $2; }
+again() { slopctl stop $2; slopctl start $2; echo "start-$?"; show $1 $2; }
+cat /etc/passwd >/tmp/passwd
+show begin worker
+grep -v -F testacct /tmp/passwd >/etc/passwd
+slopctl reload worker
+show gone worker
+echo 'restrat = no' >>/etc/slop/services/available/worker.conf
+slopctl reload worker
+show gone-and-wrong worker
+again gone-and-wrong-start worker
+cat /tmp/passwd >/etc/passwd
+grep -v -F restrat /etc/slop/services/available/worker.conf >/tmp/unit
+cat /tmp/unit >/etc/slop/services/available/worker.conf
+slopctl reload worker
+show repaired worker
+again repaired-start worker
+
+grep -v -F otheracct /tmp/passwd >/etc/passwd
+echo 'restrat = no' >>/etc/slop/services/available/other.conf
+slopctl reload
+show both other
+cat /tmp/passwd >/etc/passwd
+slopctl reload other
+again back-start other
+echo 'otheracct:x:2222:1235::/:/bin/slopsh' >/etc/passwd
+slopctl reload other
+show changed other
+again changed-start other
+echo script-ends
+sleep 600
+"""
+    with Machine({f"{available}/worker.conf": unit("testacct"), f"{available}/other.conf": unit("otheracct"),
+                  "etc/passwd": "root:x:0:0:root:/:/bin/slopsh\ntestacct:x:1234:1234::/:/bin/slopsh\n"
+                                "otheracct:x:1235:1235::/:/bin/slopsh\n",
+                  "etc/group": "root:x:0:\ntestacct:x:1234:\notheracct:x:1235:\n",
+                  f"{available}/test.conf": "exec = /bin/slopsh\narg = /test\nafter = logger worker other\n",
+                  "test": script}) as vm:
+        vm.until("script-ends")
+        parts = {}
+        for part in vm.log.decode(errors="replace").split("[test] == ")[1:]:
+            name, text = part.split("\r\n", 1)
+            parts[name] = {key: value for key, _, value in
+                           (line.removeprefix("[test] ").partition("=") for line in text.split("\r\n"))}
+        def pid(name):
+            return int(parts[name]["pid"])
+        for name in ("begin", "gone", "gone-and-wrong", "repaired-start", "both", "back-start", "changed"):
+            check(pid(name) > 0, f"{name}: the service does not run")
+        check(pid("begin") == pid("gone") == pid("gone-and-wrong") and pid("back-start") == pid("changed"),
+              "a reload has replaced the process")
+        for name, reason in (("gone-and-wrong", "user 'testacct' does not exist"),
+                             ("both", "user 'otheracct' does not exist"),
+                             ("changed", "user 'otheracct' has other IDs or groups now")):
+            check(reason in parts[name].get("reason", ""), f"{name}: {parts[name].get('reason')}")
+        for name in ("gone-and-wrong-start", "changed-start"):
+            check(pid(name) == 0, f"{name}: the service was started without its account")
 
 
 # Stands for the login of slopuser, which the SDK's image does not have. The real one asks for the password.
@@ -285,7 +361,7 @@ def console_lines():
             check(line.encode() in vm.log[at:], f"no line '{line}' at the end")
 
 
-CASES = [console_lines, orphans, power_button, power_key, power_button_in_waits, endless_oneshot, rescue_login,
+CASES = [console_lines, orphans, power_button, power_key, power_button_in_waits, endless_oneshot, kept_identity, rescue_login,
          rescue_login_program, no_rescue_login]
 
 

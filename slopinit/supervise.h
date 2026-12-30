@@ -57,6 +57,9 @@ void supervise_close_output(struct service *svc);
 /* The pause before a restart after ATTEMPTS runs in a row that ended too soon. */
 unsigned int supervise_restart_pause(unsigned int delay_ms, unsigned int attempts);
 
+/* The unit is no longer to be started when what it requires has ended well. */
+void supervise_cancel_waiting(struct service *svc);
+
 /* Start units whose restart timer expired. */
 void supervise_timers(struct service_table *table, int shutting_down);
 

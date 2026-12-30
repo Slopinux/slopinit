@@ -1350,6 +1350,41 @@ static void test_reload_planning(void)
           "reload action names are stable");
 }
 
+/* A running unit whose file got a mistake before its user. Since its start the account USER is as it
+ * was, or has another UID, or is gone. */
+static void test_kept_identity(const char *user, uid_t uid, const char *problem)
+{
+    static struct service_table tables[3];
+    struct service *svc;
+    char expected[SLOP_REASON_MAX];
+    int i;
+
+    clear_tree();
+    make_tree();
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\nuser = root\n");
+    link_unit("keep");
+    (void)service_load(&tables[0], AVAILABLE, ENABLED);
+    svc = &tables[0].services[0];
+    (void)snprintf(svc->user, sizeof svc->user, "%s", user);
+    svc->uid = uid;
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\nrestrat = no\nuser = root\n");
+    (void)snprintf(expected, sizeof expected, "%s/keep.conf:2: unknown key 'restrat'; "
+                   "the old definition stays in force%s", AVAILABLE, problem);
+    for (i = 1; i < 3; i++) { /* The next reload must not forget it. */
+        struct reload_plan plan;
+
+        svc->state = SERVICE_RUNNING;
+        svc->pid = 101;
+        (void)service_load(&tables[i], AVAILABLE, ENABLED);
+        reload_keep_running_definitions(&tables[i], &tables[i - 1], NULL);
+        svc = &tables[i].services[0];
+        check(reload_plan_all(&tables[i - 1], &tables[i], &plan) == 0, "a plan with a kept unit builds");
+        expect_action(&plan, "keep", RELOAD_UNCHANGED, "its process is left alone");
+        check(svc->kept && strcmp(svc->problem, expected) == 0, svc->problem);
+        check(service_is_broken(svc) == (problem[0] != '\0'), "it can start again only with a right account");
+    }
+}
+
 /* A running unit whose new file is wrong goes on, and a unit whose file is repaired is started. */
 static void test_reload_wrong_file(void)
 {
@@ -1649,6 +1684,10 @@ int main(void)
     test_group_snapshot_reload();
     test_reload_planning();
     test_reload_wrong_file();
+    test_kept_identity("root", 0, "");
+    test_kept_identity("root", 1234, ", but it cannot start again: user 'root' has other IDs or groups now");
+    test_kept_identity("slopinit-no-such-user", 1234,
+                       ", but it cannot start again: user 'slopinit-no-such-user' does not exist");
     test_log_limit();
     test_restart_pause();
     test_requires_depth();

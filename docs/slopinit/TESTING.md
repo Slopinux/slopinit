@@ -49,7 +49,9 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   `orphans`: forty orphans are reaped without a line about them.
   `power_button` and `power_key`: the machine switches off, but only after the services have been stopped, and
   other keys do nothing. `power_button_in_waits`: also during an endless start and in a busy rescue shell.
-  `endless_oneshot`: the boot goes on without a `oneshot` that never ends, and what requires it starts later.
+  `endless_oneshot`: the boot goes on without a `oneshot` that never ends, and what requires it starts later, but not
+  what was disabled while it waited. `kept_identity`: a service whose file is wrong goes on, but starts again only
+  with an account that is there and is the same.
   `rescue_login`, `rescue_login_program` and `no_rescue_login`: root can log in and repair the files when no
   login service works, and only then. A script stands for `login`, which the SDK's image does not have.
 - `slopinit-control-test` runs as root in a booted Slopinux and sends PID 1 the requests of

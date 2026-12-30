@@ -408,7 +408,10 @@ without dispatching more control requests or starting new services.
 - **Choice:** a running unit whose new file is wrong keeps its process and its old definition, also for later
   restarts, until a reload finds a right file. `RELOAD` reports it as `failed` with the reason.
 - **Users:** if the new file or the account database gives no valid user or group, the process goes on, but the unit is not
-  started again after its end. A service never starts with an identity that cannot be resolved now.
+  started again after its end. A service never starts with an identity that cannot be resolved now. Each reload also looks up
+  the user and group of the definition that stays, because a mistake in the file can come before its user. If the account is
+  gone, or has another UID, GID or list of groups, the unit does not start again until a reload finds it right. A list of
+  groups that cannot be read stays, as for a right file (D-052).
 - **Repaired files:** an enabled unit that could not start because of its file is started when a reload finds it right.
 - **Removed files:** a running unit is `stopped` as before. One without a process is now `removed`, not `unchanged`.
 
@@ -425,7 +428,8 @@ without dispatching more control requests or starting new services.
 - **At most 64 unit files are read:** first those of enabled units, then by name, and not in the order of the directory. The
   message names those that are left out. A reload then changes nothing, because a unit that runs could be among them.
 - **A `oneshot` with `start_timeout = 0`** may still run for as long as it likes, but its start holds everything else up
-  for only 30 s. Then the boot goes on. Units that require it wait, and start when it has ended well. `slopctl start`
+  for only 30 s. Then the boot goes on. Units that require it wait, and start when it has ended well; one that is
+  disabled in the meantime does not. `slopctl start`
   returns after the same 30 s, and the unit is `starting`. This changes D-019 and D-061.
 - **The rescue login:** if no enabled interactive service works and the service files are to blame, slopinit starts
   `/bin/login root` on each console of the kernel, as a service `rescue-login-TTY`. A login service does not work if it is

@@ -1170,11 +1170,24 @@ static int check_requirements(const struct service_table *table, const struct se
     return ready;
 }
 
+void supervise_cancel_waiting(struct service *svc)
+{
+    if (!svc->waiting)
+        return;
+    svc->waiting = 0;
+    svc->failure[0] = '\0';
+}
+
 static void start_waiting(struct service_table *table, struct service *svc)
 {
     const char *down = "";
-    int ready = check_requirements(table, svc, &down);
+    int ready;
 
+    if (!svc->enabled) { /* It was to be started only because it was enabled at boot. */
+        supervise_cancel_waiting(svc);
+        return;
+    }
+    ready = check_requirements(table, svc, &down);
     if (ready == 0)
         return;
     if (ready > 0) {

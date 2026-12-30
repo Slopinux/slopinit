@@ -186,6 +186,10 @@ const char *service_state_name(enum service_state state);
 /* True when the unit may not be started. */
 int service_is_broken(const struct service *svc);
 
+/* 1 if the user and group of a loaded definition are still the same accounts with the same groups,
+ * else 0 and what is wrong in PROBLEM. */
+int service_identity_holds(const struct service *svc, char *problem, size_t cap);
+
 /* True when the unit has a live process or is being started, stopped or restarted. */
 int service_is_active(const struct service *svc);
 

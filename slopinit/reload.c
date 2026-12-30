@@ -68,6 +68,8 @@ void reload_keep_running_definitions(struct service_table *fresh,
     for (i = 0; i < fresh->count; i++) {
         struct service *svc = &fresh->services[i];
         char problem[SLOP_REASON_MAX];
+        char identity[128] = "";
+        char effect[192];
         int enabled = svc->enabled;
         int identity_error = svc->identity_error;
         int old_index;
@@ -81,10 +83,15 @@ void reload_keep_running_definitions(struct service_table *fresh,
         memcpy(problem, svc->problem, sizeof problem);
         *svc = old->services[old_index];
         svc->enabled = enabled;
-        svc->identity_error = identity_error;
+        /* A mistake before the user in the file hides whether that user is right. And the definition that
+         * stays has its own: a new process must not get an identity that is gone or has changed. */
+        svc->identity_error = !service_identity_holds(svc, identity, sizeof identity) || identity_error;
         svc->kept = 1;
-        (void)snprintf(svc->problem, sizeof svc->problem, "%.*s; the old definition stays in force",
-                       (int)sizeof svc->problem - 40, problem);
+        (void)snprintf(effect, sizeof effect, "; the old definition stays in force%s%s",
+                       identity[0] != '\0' && !identity_error ? ", but it cannot start again: " : "",
+                       !identity_error ? identity : "");
+        (void)snprintf(svc->problem, sizeof svc->problem, "%.*s%s",
+                       (int)(sizeof svc->problem - strlen(effect) - 1), problem, effect);
         /* Only the definition: the caller carries the state over, or starts the unit anew. */
         svc->state = SERVICE_STOPPED;
         svc->pid = 0;
@@ -123,6 +130,8 @@ static enum reload_action decide(const struct service *old,
                                                      : RELOAD_UNCHANGED;
     if (old == NULL)
         return RELOAD_START;
+    if (fresh->kept)
+        return RELOAD_UNCHANGED;
     if (!old->enabled)
         return service_is_active(old) ? RELOAD_RESTART : RELOAD_START;
     /* It could not be started because of its file, and now the file is right. */

@@ -314,8 +314,7 @@ static void sort_supplementary_groups(struct service *svc)
  * that finds nothing leaves errno alone (POSIX, D-075), so errno is cleared first
  * to tell "no such account" from a database that cannot be read.
  */
-static int resolve_identity(struct service *svc, const char *path,
-                            struct service_table *table)
+static int resolve_identity(struct service *svc, char *problem, size_t cap)
 {
     struct passwd *pw;
     struct group *gr;
@@ -329,17 +328,16 @@ static int resolve_identity(struct service *svc, const char *path,
     pw = getpwnam(svc->user);
     if (pw == NULL) {
         if (errno == 0)
-            set_error(table, svc, "%s: user '%s' does not exist", path, svc->user);
+            (void)snprintf(problem, cap, "user '%s' does not exist", svc->user);
         else
-            set_error(table, svc, "%s: user '%s' cannot be resolved: %s", path,
-                      svc->user, lookup_failure(why, sizeof why, errno));
+            (void)snprintf(problem, cap, "user '%s' cannot be resolved: %s", svc->user,
+                           lookup_failure(why, sizeof why, errno));
         return -1;
     }
     home_len = strlen(pw->pw_dir);
     shell_len = strlen(pw->pw_shell);
     if (home_len >= sizeof svc->home || shell_len >= sizeof svc->shell) {
-        set_error(table, svc, "%s: user '%s' has an over-long home or shell", path,
-                  svc->user);
+        (void)snprintf(problem, cap, "user '%s' has an over-long home or shell", svc->user);
         return -1;
     }
     memcpy(svc->home, pw->pw_dir, home_len + 1);
@@ -351,10 +349,10 @@ static int resolve_identity(struct service *svc, const char *path,
         gr = getgrnam(svc->group);
         if (gr == NULL) {
             if (errno == 0)
-                set_error(table, svc, "%s: group '%s' does not exist", path, svc->group);
+                (void)snprintf(problem, cap, "group '%s' does not exist", svc->group);
             else
-                set_error(table, svc, "%s: group '%s' cannot be resolved: %s", path,
-                          svc->group, lookup_failure(why, sizeof why, errno));
+                (void)snprintf(problem, cap, "group '%s' cannot be resolved: %s", svc->group,
+                               lookup_failure(why, sizeof why, errno));
             return -1;
         }
         svc->gid = gr->gr_gid;
@@ -374,6 +372,28 @@ static int resolve_identity(struct service *svc, const char *path,
     } else {
         sort_supplementary_groups(svc);
     }
+    return 0;
+}
+
+/* The accounts can have changed since the definition was loaded, or be gone. A list of groups that
+ * cannot be read now is no reason against it: such a list also stays for a unit with a right file. */
+int service_identity_holds(const struct service *svc, char *problem, size_t cap)
+{
+    static struct service now;
+
+    if (!svc->has_user)
+        return 1;
+    now = *svc;
+    now.group_error = 0;
+    if (resolve_identity(&now, problem, cap) != 0)
+        return 0;
+    if (now.uid == svc->uid && now.gid == svc->gid &&
+        (now.group_count < 0 ? now.group_error != E2BIG
+                             : now.group_count == svc->group_count &&
+                                   memcmp(now.groups, svc->groups, (size_t)now.group_count *
+                                                                       sizeof now.groups[0]) == 0))
+        return 1;
+    (void)snprintf(problem, cap, "user '%s' has other IDs or groups now", svc->user);
     return 0;
 }
 
@@ -613,7 +633,8 @@ static int parse_unit(struct service *svc, const char *path,
         set_error(table, svc, "%s: group requires user", path);
         return -1;
     }
-    if (resolve_identity(svc, path, table) != 0) {
+    if (resolve_identity(svc, error, sizeof error) != 0) {
+        set_error(table, svc, "%s: %s", path, error);
         svc->identity_error = 1;
         return -1;
     }

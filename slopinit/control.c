@@ -211,6 +211,7 @@ static int disable_unit(struct service_table *table, const char *name, char *out
         return -1;
     }
     table->services[index].enabled = 0;
+    supervise_cancel_waiting(&table->services[index]);
     (void)out_printf(out, cap, used, "OK\n");
     return 0;
 }
@@ -302,6 +303,8 @@ static int reload_apply(struct control_context *context,
             if (old_index >= 0 && entry != NULL &&
                 entry->action == RELOAD_UNCHANGED)
                 carry_runtime(dst, &table->services[old_index]);
+            if (!dst->enabled)
+                supervise_cancel_waiting(dst);
         }
         /* The rescue login has no file. It may be the session that asks for this reload. */
         for (i = 0; i < table->count; i++) {

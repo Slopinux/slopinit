@@ -54,6 +54,32 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   with an account that is there and is the same.
   `rescue_login`, `rescue_login_program` and `no_rescue_login`: root can log in and repair the files when no
   login service works, and only then. A script stands for `login`, which the SDK's image does not have.
+- `boot-test-slopinit` and `run-test-ubsan` stop a service that writes 128 KiB
+  to each output pipe after SIGTERM before creating its state marker.
+  `run-test-queued-reboot` queues separate REBOOT and START clients while
+  PID 1 waits for a oneshot. Require both requests, no start of the stalled
+  unit and a kernel reboot.
+- `run-test-cad-frozen` puts `/dev/console` on tty1 and reads progress
+  on ttyS0. QEMU sends Ctrl-S. The guest verifies that output would
+  block, sends 32 lines through PID 1 and requires a STATUS reply.
+  Ctrl-Alt-Del must then deliver SIGTERM to the service with output still
+  stopped and restart the kernel, without a Ctrl-Q.
+- `run-test-cad-second` holds the first Ctrl-Alt-Del for one second.
+  A service with a 60-second stop timeout must report receipt of SIGTERM
+  and the VM must stay up for two more seconds. A separate second press
+  must restart the kernel within ten seconds, before the service timeout.
+- `run-test-cad` checks the kernel setting and a SIGINT reboot. While PID 1
+  waits for a oneshot, that unit queues START for another oneshot with no
+  start timeout and sends SIGINT. Starting the queued unit fails the test.
+  `run-test-cad-disk`
+  uses `mke2fs` to make a temporary ext4 disk, writes a file in rescue mode,
+  and starts a foreground script that announces readiness and waits for input.
+  Only then does QEMU send Ctrl-Alt-Del. Before the SIGINT reboot message,
+  PID 1 must report stopping and reaping rescue processes, with a positive
+  count and no wait failure or SIGKILL timeout. The test reads the serial log through
+  EOF, rejects an early return from `read` and requires `reboot: Restarting system`.
+  A panic or poweroff fails the test even on a zero QEMU exit status.
+  A second boot reads the saved file.
 - `slopinit-control-test` runs as root in a booted Slopinux and sends PID 1 the requests of
   `tests/slopinit/control-messages.c` without `slopctl`. It checks the answer and the effect on a unit. As a
   `notify` unit it sends the kept `READY=1`. The list is only ever added to: every later version must

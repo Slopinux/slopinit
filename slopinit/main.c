@@ -33,6 +33,10 @@
 #define SERVICES_AVAILABLE "/etc/slop/services/available"
 #define SERVICES_ENABLED "/etc/slop/services/enabled"
 
+/* Linux reboot(2) commands absent from this SDK's sys/reboot.h. */
+#define CAD_OFF 0U
+#define CAD_ON 0x89abcdefU
+
 static struct service_table table;
 static int order[SLOP_MAX_SERVICES];
 static int order_count;
@@ -72,9 +76,9 @@ static void setup_console(void)
             errno != EEXIST)
             slop_log("slopinit: mknod /dev/console failed: errno %d\n", errno);
     }
-    fd = open("/dev/console", O_RDWR | O_NOCTTY);
+    fd = open("/dev/console", O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0)
-        fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY);
+        fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         slop_log("slopinit: no console: errno %d\n", errno);
         return;
@@ -149,7 +153,7 @@ static void setup_signals(void)
     }
     /* Linux reboot(2), LINUX_REBOOT_CMD_CAD_OFF: send SIGINT to PID 1
      * instead of restarting before services stop and filesystems sync. */
-    if (getpid() == 1 && slop_reboot(0) != 0)
+    if (getpid() == 1 && slop_reboot(CAD_OFF) != 0)
         slop_log("slopinit: cannot disable immediate Ctrl-Alt-Del: errno %d\n", errno);
 }
 
@@ -176,6 +180,11 @@ static void handle_signals(int *shutdown_request)
             *shutdown_request = 1;
             break;
         case SIGINT:
+            /* Only a kernel-delivered first press arms an emergency
+             * second press. A control command or kill(1) must not turn
+             * the first keyboard request into an unsynced restart. */
+            if (info.ssi_pid == 0 && getpid() == 1 && slop_reboot(CAD_ON) != 0)
+                slop_log("slopinit: cannot arm emergency Ctrl-Alt-Del: errno %d\n", errno);
             slop_log("slopinit: SIGINT: reboot\n");
             *shutdown_request = 2;
             break;
@@ -212,6 +221,8 @@ static void shutdown_system(int command)
     slop_log_console(1);
     slop_log("slopinit: %s: stopping services\n",
              command == 2 ? "reboot" : "poweroff");
+    /* Send the request and the reason while the journal is still running. */
+    logfwd_flush();
     supervise_stop_all(&table, order, order_count);
     control_close();
     for (i = 0; i < sizeof mount_points / sizeof mount_points[0]; i++) {

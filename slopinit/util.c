@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <sys/stat.h>
@@ -16,6 +17,49 @@ slop_u64 slop_now_ms(void)
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
         return 0;
     return (slop_u64)ts.tv_sec * 1000ULL + (slop_u64)ts.tv_nsec / 1000000ULL;
+}
+
+/* Ctrl-S can stop a tty indefinitely. Share one 500 ms deadline across
+ * a burst of writes. A timeout disables waiting until a write succeeds;
+ * a quiet interval between EAGAINs starts a new budget. The journal
+ * receives the record independently of this console copy. */
+void slop_console_write(const char *data, size_t len)
+{
+    enum { WAIT_MS = 500 };
+    static int nonblocking;
+    static slop_u64 deadline, last_busy;
+    static int stalled;
+
+    /* Early boot messages use the descriptor inherited from Linux.
+     * setup_console replaces it with a new O_NONBLOCK open. */
+    if (!nonblocking) {
+        int flags = fcntl(1, F_GETFL);
+        if (flags < 0 || fcntl(1, F_SETFL, flags | O_NONBLOCK) != 0)
+            return;
+        nonblocking = 1;
+    }
+    while (len > 0) {
+        ssize_t n = write(1, data, len);
+        if (n > 0) {
+            data += n;
+            len -= (size_t)n;
+            stalled = 0;
+            continue;
+        }
+        if (n == 0 || errno != EAGAIN || stalled)
+            return;
+        slop_u64 now = slop_now_ms();
+        if (deadline == 0 || now - last_busy > WAIT_MS)
+            deadline = now + WAIT_MS;
+        last_busy = now;
+        struct pollfd out = { .fd = 1, .events = POLLOUT };
+        /* Even a writable poll can race another writer. Require progress
+         * before polling again. */
+        stalled = 1;
+        if (now == 0 || now >= deadline ||
+            poll(&out, 1, (int)(deadline - now)) != 1 || !(out.revents & POLLOUT))
+            return;
+    }
 }
 
 slop_u64 slop_realtime_ns(void)

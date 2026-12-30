@@ -53,8 +53,8 @@ static void emit(struct service *svc, const char *stream, const char *data,
         int n = snprintf(prefix, sizeof prefix, "[%s] ", svc->name);
 
         if (n > 0) {
-            (void)slop_write_all(1, prefix, (size_t)n);
-            (void)slop_write_all(1, data, len);
+            slop_console_write(prefix, (size_t)n);
+            slop_console_write(data, len);
         }
     }
 }

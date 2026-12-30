@@ -14,7 +14,7 @@ Only verified facts, current state only: replace outdated text, do not add a log
 
 - Ctrl-Alt-Del requests the normal SIGINT shutdown. `make check`, `make run-tests`
   (including the CAD setting and SIGINT reboot in KVM) and `make release` passed 2026-12-30.
-  The rescue shell also responds during a foreground command: a keyboard
+  The foreground child signals readiness before Ctrl-Alt-Del. A keyboard
   restart with kernel confirmation and a second boot with the saved ext4 file passed in KVM.
 
 - **State:** SYSTEM-TESTED

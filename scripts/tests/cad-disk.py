@@ -28,7 +28,7 @@ def boot(args, first):
         try:
             expect(b"slopsh$ ")
             vm.stdin.write(b"mkdir /mnt && mount -t ext4 /dev/vda /mnt && " +
-                           (b"echo saved > /mnt/data && echo cad-ready && sleep 180\r" if first
+                           (b"echo saved > /mnt/data && /bin/slopsh /cad-job\r" if first
                             else b"cat /mnt/data && exit\r"))
             vm.stdin.flush()
             if first:
@@ -42,7 +42,7 @@ def boot(args, first):
                 # EOF: with -no-reboot, even panic=1 can exit QEMU with 0.
                 tail, _ = vm.communicate(timeout=30)
                 log.extend(tail)
-                if (vm.returncode != 0 or b"Kernel panic" in log or
+                if (vm.returncode != 0 or b"Kernel panic" in log or b"cad-ended" in log or
                         b"reboot: Power down" in log or
                         b"reboot: Restarting system" not in log):
                     raise RuntimeError(f"expected clean reboot: {log[-1000:]!r}")
@@ -58,6 +58,9 @@ def main():
     with tempfile.TemporaryDirectory(dir=build) as temp:
         tree = Path(temp, "tree")
         tree.mkdir()
+        # Only the foreground child can announce readiness. Keep it waiting
+        # on serial input; the keyboard event goes to QEMU's monitor instead.
+        (tree / "cad-job").write_text("echo cad-ready\nread line\necho cad-ended\n")
         shutil.copy(Path(build, "bin/slopinit"), tree / "init")
         overlay = Path(temp, "init.cpio")
         subprocess.run([sys.executable, "sdk/mkcpio.py", tree, overlay], check=True)

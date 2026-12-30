@@ -37,8 +37,9 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   PID 1, where undefined behaviour ends in a kernel panic.
 - `run-test-cad` checks the kernel setting and a SIGINT reboot. `run-test-cad-disk`
   uses `mke2fs` to make a temporary ext4 disk, writes a file in rescue mode,
-  sends Ctrl-Alt-Del through the QEMU keyboard while the shell is busy and
-  reads the serial log through EOF and requires `reboot: Restarting system`.
+  and starts a foreground script that announces readiness and waits for input.
+  Only then does QEMU send Ctrl-Alt-Del. The test reads the serial log through
+  EOF, rejects an early return from `read` and requires `reboot: Restarting system`.
   A panic or poweroff fails the test even on a zero QEMU exit status.
   A second boot reads the saved file.
 - `slopinit-control-test` runs as root in a booted Slopinux and sends PID 1 the requests of

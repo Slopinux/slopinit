@@ -920,6 +920,9 @@ int supervise_start(struct service_table *table, struct service *svc,
     }
     if (interactive && !svc->rescue)
         free_terminal(table, svc);
+    /* From here on somebody may be typing there. */
+    if (interactive)
+        slop_log_console(0);
     if (!interactive) {
         if (make_pipe(out) != 0) {
             svc->state = SERVICE_FAILED;

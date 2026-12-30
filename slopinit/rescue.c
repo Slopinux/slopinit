@@ -321,6 +321,7 @@ void rescue_login_check(struct service_table *table, int *order, int *order_coun
     }
     if (!lost)
         return;
+    slop_log_console(1);
     if (access(RESCUE_LOGIN, X_OK) != 0) {
         slop_log("slopinit: no login service works, and there is no " RESCUE_LOGIN "\n");
         return;

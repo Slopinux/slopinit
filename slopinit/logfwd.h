@@ -13,7 +13,9 @@ void logfwd_record_identity(const char *service, int pid, const char *stream,
                             uid_t uid, gid_t gid, const char *data, size_t len);
 void logfwd_flush(void);
 
-/* Format to the console and the journal as the "slopinit" service. */
+/* Format to the console and the journal as the "slopinit" service. While the console belongs to an
+ * interactive service, the lines go only to the journal. */
 void slop_log(const char *format, ...) __attribute__((format(printf, 1, 2)));
+void slop_log_console(int enabled);
 
 #endif

@@ -394,6 +394,13 @@ static void flush_queue(void)
     }
 }
 
+static int console_enabled = 1;
+
+void slop_log_console(int enabled)
+{
+    console_enabled = enabled;
+}
+
 void slop_log(const char *format, ...)
 {
     char message[1024];
@@ -407,6 +414,7 @@ void slop_log(const char *format, ...)
         return;
     if ((size_t)n >= sizeof message)
         n = (int)sizeof message - 1;
-    (void)slop_write_all(1, message, (size_t)n);
+    if (console_enabled)
+        (void)slop_write_all(1, message, (size_t)n);
     logfwd_record("slopinit", (int)getpid(), "out", message, (size_t)n);
 }

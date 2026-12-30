@@ -261,7 +261,31 @@ def orphans():
         check(b"orphan" not in vm.log, "a line for an orphan")
 
 
-CASES = [orphans, power_button, power_key, power_button_in_waits, endless_oneshot, rescue_login, rescue_login_program,
+def console_lines():
+    """From the first interactive service to the shutdown no line of slopinit gets onto the console."""
+    with Machine({f"{SERVICES}/available/getty.conf": getty("echo getty-runs; read line; echo got-$line; exit 1",
+                                                              "after = logger\n"),
+                  f"{SERVICES}/available/broken.conf": "exec = bin/false\n",
+                  "test": "slopctl start test\nslopctl reload\n(true &)\necho script-ends\nsleep 600\n",
+                  f"{SERVICES}/available/test.conf": "exec = /bin/slopsh\narg = /test\nafter = getty\n"
+                 }) as vm:
+        vm.until("broken.conf:1: exec must be an absolute path")
+        at = vm.until("getty-runs")
+        vm.until("script-ends", at)
+        vm.type("one")
+        at = vm.until("got-one", at)
+        at = vm.until("getty-runs", at)
+        vm.quiet(1)
+        begin = vm.log.index(b"getty-runs")
+        check(b"slopinit: started logger" in vm.log[:begin], "no lines before the first interactive service")
+        check(b"slopinit: " not in vm.log[begin:], "a line of slopinit in the interactive service")
+        vm.qmp("system_powerdown")
+        vm.until_end()
+        for line in ("slopinit: poweroff: stopping services", "slopinit: powering off"):
+            check(line.encode() in vm.log[at:], f"no line '{line}' at the end")
+
+
+CASES = [console_lines, orphans, power_button, power_key, power_button_in_waits, endless_oneshot, rescue_login, rescue_login_program,
          no_rescue_login]
 
 

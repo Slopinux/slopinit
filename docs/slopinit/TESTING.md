@@ -57,6 +57,8 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   A second boot reads the saved file.
 - `make run-test-machine` (part of `make run-tests`, `scripts/tests/machine-test.py`) boots one image for each
   case that needs more than a script in the machine. `machine-test.py PROGRAM CASE` runs one of them.
+  `console_lines`: slopinit writes on the console before the first interactive service and at the shutdown,
+  and not between them.
   `orphans`: forty orphans are reaped without a line about them.
   `power_button` and `power_key`: the machine switches off, but only after the services have been stopped, and
   other keys do nothing. `power_button_in_waits`: also during an endless start and in a busy rescue shell.

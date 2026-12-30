@@ -456,3 +456,15 @@ without dispatching more control requests or starting new services.
   about its start, and about refused readiness messages are limited to 20 in a minute for each unit. One line then says how
   many were left out. The limit is for each unit, so a busy one does not hide another.
 - **Not limited:** errors in the files, failed starts, timeouts and what `slopctl` asks for: only root causes them.
+
+## slopinit-008 — Lines of slopinit on the console
+
+- **Date:** 2026-12-30 · **Status:** implemented; changes D-019.
+- **Problem:** every `slopctl` command, restart and orphan put a line into the login prompt, the installer's
+  question or the program that ran on the console.
+- **Choice:** when the first unit with `console = interactive` starts, slopinit stops writing on the console. Its lines
+  go to the journal, and what `slopctl` asked for is in the answer. Two things are written again: that no login service
+  works (slopinit-005), and everything from the beginning of the shutdown, with a failure of `reboot(2)`.
+- **Without a journal** the lines are not shown either: the installer has none, and its question was the worst case. This
+  gives up a part of D-019, by which PID 1 always wrote on the console.
+- **Not changed:** the output of a unit with `console = yes`, because its file asks for it.

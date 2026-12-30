@@ -208,6 +208,8 @@ static void shutdown_system(int command)
     size_t i;
 
     shutting_down = 1;
+    /* The interactive services end now, and people wait for the last line before they switch off. */
+    slop_log_console(1);
     slop_log("slopinit: %s: stopping services\n",
              command == 2 ? "reboot" : "poweroff");
     supervise_stop_all(&table, order, order_count);

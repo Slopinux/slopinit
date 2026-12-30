@@ -14,6 +14,9 @@ an older one must keep working. So slopinit is released before a `slopctl` that 
 
 The power button is the same as `slopctl poweroff`: the services end and the files are written first.
 
+slopinit writes what it does on the console until the first service with `console = interactive`, such as a
+login, starts there, and again from the shutdown on. In between it is in the journal: `sloplog -u slopinit`.
+
 If mistakes in the service files leave no login, slopinit asks for root's password on each console. Repair
 the files there and type `slopctl reload`.
 

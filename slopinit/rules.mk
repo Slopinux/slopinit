@@ -61,13 +61,13 @@ $(LOGFWD_TEST_IMPL): slopinit/logfwd.c
 	    $(CC) $(CFLAGS) -DSLOPLOG_TEST -Isloplogd/include -c -o $@ $<
 
 $(LOGFWD_TEST): $(LOGFWD_TEST_OBJ) $(LOGFWD_TEST_IMPL) $(OBJ)/slopinit/util.o \
-                $(OBJ)/slopinit/supervise.o $(OBJ)/slopinit/service.o \
+                $(OBJ)/slopinit/supervise.o $(OBJ)/slopinit/service.o $(OBJ)/slopinit/power.o \
                 $(SLOPLIBC_START) $(SLOPLIBC_LIB)
 	@mkdir -p $(dir $@)
 	@$(BUILD_STEP) $(LOGS)/link-logfwd-test.log \
 	    $(CC) $(LDFLAGS) -Wl,-Map=$@.map -o $@ \
 	    $(LOGFWD_TEST_OBJ) $(LOGFWD_TEST_IMPL) $(OBJ)/slopinit/util.o \
-	    $(OBJ)/slopinit/supervise.o $(OBJ)/slopinit/service.o \
+	    $(OBJ)/slopinit/supervise.o $(OBJ)/slopinit/service.o $(OBJ)/slopinit/power.o \
 	    $(SLOPLIBC_START) $(SLOPLIBC_LIB)
 
 $(LOGFWD_TEST_AUDIT): $(LOGFWD_TEST) $(ELF_AUDIT)

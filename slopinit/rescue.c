@@ -10,7 +10,7 @@
  * process, at most RESCUE_TERM_WAIT_MS to exit, then SIGKILL and at most
  * RESCUE_KILL_WAIT_MS. Only then does the normal boot continue: units are loaded from
  * the repaired files and the login prompt appears. SIGINT (including Ctrl-Alt-Del)
- * requests a clean restart even with a busy shell. SIGTERM is acted on at shell exit.
+ * requests a clean restart even with a busy shell, and the power button a clean poweroff. SIGTERM is acted on at shell exit.
  *
  * This adds no privilege: whoever can edit the kernel command line can already boot
  * with init=/bin/slopsh. The option only makes that path usable (mounts, a
@@ -29,6 +29,7 @@
 #include <unistd.h>
 
 #include "logfwd.h"
+#include "power.h"
 #include "rescue.h"
 #include "util.h"
 
@@ -216,9 +217,10 @@ void rescue_run(void)
             slop_log("slopinit: rescue shell: waitpid failed: errno %d\n", errno);
             return;
         }
-        /* Leave SIGINT queued for main's signalfd and use the same bounded
-         * cleanup for the shell itself as for its background jobs. */
-        if (sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 1) {
+        /* Leave SIGINT, or SIGTERM of the power button, queued for main's signalfd
+         * and use the same bounded cleanup for the shell itself as for its background jobs. */
+        if (power_button() ||
+            (sigpending(&pending) == 0 && sigismember(&pending, SIGINT) == 1)) {
             stop_leftovers();
             return;
         }

@@ -41,5 +41,11 @@ QEMU_SUITES += run-test-cad-disk
 .PHONY: run-test-cad-disk
 run-test-cad-disk: $(BUILD)/.audit-slopinit
 	@$(PYTHON) scripts/tests/cad-disk.py "$(BUILD)" "$(KERNEL)"
+# The cases that need the keys, the power button or the serial line of the machine.
+QEMU_SUITES += run-test-machine
+.PHONY: run-test-machine
+run-test-machine: $(BUILD)/.audit-slopinit
+	@BUILD="$(BUILD)" KERNEL="$(KERNEL)" TIMEOUT="$(TIMEOUT)" \
+	    $(PYTHON) scripts/tests/machine-test.py $(SLOPINIT)
 # A trap of the UBSan build ends PID 1, and the kernel panics.
 $(eval $(call PID1_TEST,run-test-ubsan,tests/slopinit/boot.sl,slopinit-ubsan,[result] boot-test: PASS,poweroff))

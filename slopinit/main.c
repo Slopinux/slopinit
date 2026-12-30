@@ -24,6 +24,7 @@
 
 #include "control.h"
 #include "logfwd.h"
+#include "power.h"
 #include "rescue.h"
 #include "service.h"
 #include "supervise.h"
@@ -303,11 +304,13 @@ int main(int argc, char **argv)
     slop_log("slopinit: boot complete (%d unit(s))\n", table.count);
 
     while (!shutting_down) {
-        struct pollfd fds[2 + SLOP_MAX_SERVICES * 3 + 8];
-        int indexes[2 + SLOP_MAX_SERVICES * 3 + 8];
-        int is_err[2 + SLOP_MAX_SERVICES * 3 + 8];
+        struct pollfd fds[2 + SLOP_MAX_SERVICES * 3 + 8 + POWER_DEVICES];
+        int indexes[2 + SLOP_MAX_SERVICES * 3 + 8 + POWER_DEVICES];
+        int is_err[2 + SLOP_MAX_SERVICES * 3 + 8 + POWER_DEVICES];
         int control_clients[8];
+        int power_devices[POWER_DEVICES];
         int client_count;
+        int device_count;
         int count = 0;
         int timeout = 250;
         int ret;
@@ -335,6 +338,17 @@ int main(int argc, char **argv)
             fds[count].events = POLLIN;
             fds[count].revents = 0;
             indexes[count] = -2;
+            is_err[count] = 0;
+            count++;
+        }
+        /* Reads a press, which wakes the poll below up, and turns it into SIGTERM. */
+        (void)power_button();
+        device_count = power_fds(power_devices);
+        for (i = 0; i < device_count; i++) {
+            fds[count].fd = power_devices[i];
+            fds[count].events = POLLIN;
+            fds[count].revents = 0;
+            indexes[count] = -3;
             is_err[count] = 0;
             count++;
         }

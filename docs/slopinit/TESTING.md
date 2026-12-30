@@ -52,6 +52,10 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   EOF, rejects an early return from `read` and requires `reboot: Restarting system`.
   A panic or poweroff fails the test even on a zero QEMU exit status.
   A second boot reads the saved file.
+- `make run-test-machine` (part of `make run-tests`, `scripts/tests/machine-test.py`) boots one image for each
+  case that needs more than a script in the machine. `machine-test.py PROGRAM CASE` runs one of them.
+  `power_button` and `power_key`: the machine switches off, but only after the services have been stopped, and
+  other keys do nothing. `power_button_in_waits`: also during an endless start and in a busy rescue shell.
 - `slopinit-control-test` runs as root in a booted Slopinux and sends PID 1 the requests of
   `tests/slopinit/control-messages.c` without `slopctl`. It checks the answer and the effect on a unit. As a
   `notify` unit it sends the kept `READY=1`. The list is only ever added to: every later version must

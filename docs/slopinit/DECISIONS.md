@@ -374,3 +374,15 @@ without dispatching more control requests or starting new services.
 - **Consequences:** `/dev` is lazily detached rather than synchronously unmounted at
   shutdown; its superblock goes away with the last console reference or the reboot.
   `UNEXPECTED_PATTERN` is part of the runner's test-mode interface.
+
+## slopinit-002 — The power button switches the machine off cleanly
+
+- **Date:** 2026-12-30 · **Status:** implemented.
+- **Problem:** the kernel reports the power button at `/dev/input`, but nothing read it.
+- **Choice:** slopinit opens each `/dev/input/event*` that has `KEY_POWER`: the ACPI button, and keyboards with such a
+  key. It looks again whenever `/dev/input` changes. A press becomes SIGTERM to PID 1, so it also ends the start of a
+  service that never finishes. In the rescue shell it acts at once, as Ctrl-Alt-Del does (slopinit-001).
+- **Keyboards:** slopinit never grabs a device, so the desktop and the consoles still get every key. With
+  `EVIOCSMASK` it asks for the power key alone, so PID 1 does not see what is typed.
+- **Limits:** no login is needed, as with the switch of the machine. While a program grabs a keyboard, as the desktop
+  does, the power key of that keyboard does nothing. The button still works.

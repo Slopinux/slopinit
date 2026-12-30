@@ -20,6 +20,7 @@
 #include <unistd.h>
 
 #include "logfwd.h"
+#include "power.h"
 #include "service.h"
 #include "slopinit.h"
 #include "supervise.h"
@@ -741,7 +742,7 @@ static int notify_timeout(struct service_table *table, struct service *svc, int 
 }
 
 /*
- * PID 1 handles SIGTERM (poweroff) and SIGINT (reboot) through its signalfd, which is
+ * PID 1 handles SIGTERM (poweroff, also for the power button) and SIGINT (reboot) through its signalfd, which is
  * only read from the main loop. A start wait checks for them without consuming them,
  * so a unit that is slow to become ready cannot hold off a shutdown request.
  */
@@ -749,6 +750,7 @@ static int shutdown_pending(void)
 {
     sigset_t pending;
 
+    (void)power_button();
     if (sigpending(&pending) != 0)
         return 0;
     return sigismember(&pending, SIGTERM) == 1 || sigismember(&pending, SIGINT) == 1;

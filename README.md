@@ -12,6 +12,8 @@ an older one must keep working. So slopinit is released before a `slopctl` that 
 `sloplogd.header` pins the protocol of the journal, which belongs to
 [sloplogd](https://github.com/Slopinux/sloplogd).
 
+The power button is the same as `slopctl poweroff`: the services end and the files are written first.
+
 [docs/slopinit/DECISIONS.md](docs/slopinit/DECISIONS.md) describes the services and how they are
 supervised, and [docs/slopinit/STATUS.md](docs/slopinit/STATUS.md) what is missing. The package has only
 the program: an image has a copy of it as `/init`. The services of the Slopinux images belong to

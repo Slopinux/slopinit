@@ -7,7 +7,7 @@ Commits before the one that added this file were made in `Slopinux/slopinux`. Nu
 
 ```sh
 make check
-make run-tests
+make run-tests  # includes the keyboard restart test; needs mke2fs (e2fsprogs)
 make release
 ```
 

@@ -29,12 +29,60 @@ would contain it.
 The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs slopinit with `slopctl`,
 `sloplogd`, `sloplog` and others. They stay in `Slopinux/slopinux` (see the end).
 
-- `make run-tests` boots Slopinux in QEMU with this build as PID 1, three times; in Slopinux/slopinux
+- `make run-tests` boots Slopinux in QEMU with this build as PID 1; in Slopinux/slopinux
   `make run-test-sdk` runs the first of them. `tests/slopinit/boot.sl` checks the mounts, `slopinit-control-test` (the next
   item), a `notify` unit that says it is ready and one that does not, the restart after a failure,
   `requires` and `after`, and that a stopped service has no process. `tests/slopinit/reboot.sl` sends the
   kept `REBOOT`, and the machine must restart. `run-test-ubsan` is `boot.sl` again with `slopinit-ubsan` as
   PID 1, where undefined behaviour ends in a kernel panic.
+- `boot-test-slopinit` and `run-test-ubsan` stop a service that writes 128 KiB
+  to each output pipe after SIGTERM before creating its state marker.
+  `run-test-queued-reboot` queues separate REBOOT and START clients while
+  PID 1 waits for a oneshot. Require both requests, no start of the stalled
+  unit and a kernel reboot.
+- `run-test-cad-frozen` puts `/dev/console` on tty1 and reads progress
+  on ttyS0. Require a successful console write before QEMU sends Ctrl-S;
+  a non-blocking write can see EAGAIN during boot logging. The guest
+  then verifies that output would
+  block, sends 32 lines through PID 1 and requires a STATUS reply.
+  Ctrl-Alt-Del must then deliver SIGTERM to the service with output still
+  stopped and restart the kernel, without a Ctrl-Q.
+- `run-test-cad-second` and `run-test-cad-held` use QEMU's USB keyboard
+  so Linux repeats Delete during a two-second hold. The SIGTERM handler
+  checks that immediate restart is disabled one second into the hold.
+  `second` waits for it to become enabled after release, then a separate
+  press must restart the kernel within ten seconds during a 60-second stop.
+  `held` sets a 750 ms first repeat delay with KDKBDREP and writes a file
+  from the handler. `run-test-cad-slow` uses that delay with an immediate
+  save, so sync starts before the first repeat. Both limit writes to
+  1 KiB/s, then lift the limit, require the normal reboot message and
+  read the file on the next boot.
+- `run-test-cad-sync` keeps the disk throttled after the logger stops.
+  A new press must restart the kernel within ten seconds without the
+  final message that PID 1 prints after sync.
+- `run-test-cad-quiet` sends another SIGINT during a stop and samples the
+  kernel setting in the guest: off after 410 ms and on after 710 ms.
+  `run-test-cad-rescue` requires an emergency restart before SIGKILL
+  while a rescue job ignores SIGTERM.
+- `run-test-cad-boot` interrupts a boot oneshot and rejects the start of
+  the next unit. `run-test-cad-pair` queues SIGTERM and SIGINT from the
+  oneshot and requires poweroff. `run-test-cad-deps` makes a provider
+  fail during an unrelated stop. Its dependent must receive SIGTERM
+  before that stop finishes.
+- `run-test-cad-reboot` and `run-test-cad-poweroff` start shutdown via
+  `slopctl` and require a keyboard restart during the same long stop.
+- `run-test-cad` checks the kernel setting and a SIGINT reboot. While PID 1
+  waits for a oneshot, that unit queues START for another oneshot with no
+  start timeout and sends SIGINT. Starting the queued unit fails the test.
+  `run-test-cad-disk`
+  uses `mke2fs` to make a temporary ext4 disk, writes a file in rescue mode,
+  and starts a foreground script that announces readiness and waits for input.
+  Only then does QEMU send Ctrl-Alt-Del. Before the SIGINT reboot message,
+  PID 1 must report stopping and reaping rescue processes, with a positive
+  count and no wait failure or SIGKILL timeout. The test reads the serial log through
+  EOF, rejects an early return from `read` and requires `reboot: Restarting system`.
+  A panic or poweroff fails the test even on a zero QEMU exit status.
+  A second boot reads the saved file.
 - `slopinit-control-test` runs as root in a booted Slopinux and sends PID 1 the requests of
   `tests/slopinit/control-messages.c` without `slopctl`. It checks the answer and the effect on a unit. As a
   `notify` unit it sends the kept `READY=1`. The list is only ever added to: every later version must
@@ -115,7 +163,7 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
 They run it with programs of other components, from `slopinit-selftest/` and `tests/slopinit-selftest/`
 (D-274). Until the images there take the published `slopinit` package, they build the copy of these files in
 that repository, which nobody edits any more. **So no test there sees a change that is made here**, and the
-boots here have no service accounts, terminals, journal or rescue shell. Before the release of a changed
+boots here do not cover the full service and journal integration. Before the release of a changed
 program, run `run-test-slopinit` with its variants and `journal-chain-test` in a checkout of
 Slopinux/slopinux with `slopinit/` and `tests/slopinit/` from here copied over its own. The package has no
 UBSan build (D-249).

@@ -8,6 +8,9 @@ typedef unsigned long long slop_u64;
 /* Monotonic milliseconds for deadlines and restart timers. */
 slop_u64 slop_now_ms(void);
 
+/* Best-effort console copy, with one shared wait budget for PID 1 and services. */
+void slop_console_write(const char *data, size_t len);
+
 /* Wall-clock nanoseconds for journal timestamps. */
 slop_u64 slop_realtime_ns(void);
 

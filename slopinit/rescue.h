@@ -6,9 +6,10 @@ int rescue_requested(void);
 
 /*
  * Run a root slopsh on the console's tty and wait for it, reaping every child while it
- * runs. When the shell exits, stop every process it left running (SIGTERM, then
- * SIGKILL, bounded in time) and return; the caller continues the boot (D-077).
+ * runs. On SIGINT or shell exit, stop every remaining process (SIGTERM, then
+ * SIGKILL, bounded in time) and return. During cleanup let PID 1 service
+ * any shutdown request, including a separate emergency key press.
  */
-void rescue_run(void);
+void rescue_run(void (*cleanup_tick)(void));
 
 #endif

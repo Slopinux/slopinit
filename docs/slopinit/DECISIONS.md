@@ -167,6 +167,65 @@ the index of these are in
   kernel; the service test proves the resulting process cannot `setuid(0)` or read a
   root-only file.
 
+## slopinit-001 — Ctrl-Alt-Del also interrupts rescue (2026-12-30)
+
+With the kernel's immediate reboot disabled, PID 1 must handle SIGINT even
+when the rescue shell is busy. Check the pending set while reaping with
+`WNOHANG` at the rescue polling interval. During bounded cleanup, read
+signalfd and remember the shutdown request for the normal sync and reboot
+path. This changes D-077 for SIGINT only; SIGTERM still waits for shell exit.
+
+Once PID 1 reads a shutdown request it proceeds directly to shutdown.
+After signalfd consumes SIGINT a later synchronous START in the same poll
+batch cannot see it in `sigpending` and could wait indefinitely.
+During each stop wait, poll the service output pipes instead of sleeping.
+The bounded reads let SIGTERM handlers finish logging before saving data
+without dispatching more control requests or starting new services.
+
+Ctrl-S can stop the primary tty while PID 1 is writing to it. Use a
+non-blocking console for PID 1, including its early boot messages, with
+one 500 ms wait budget shared by its own messages and service output
+during a burst. Once that budget runs out, omit console output that
+would block. Keep forwarding to the journal and attempt a non-blocking
+flush before stopping the logger. Interactive services and rescue still
+open their own blocking tty descriptors.
+
+The emergency restart policy is superseded by slopinit-010.
+
+## slopinit-010 — Distinguish a held Ctrl-Alt-Del from an emergency restart (2026-12-30)
+
+Linux sends SIGINT for each repeat and no signal on release. Arming
+immediate restart on the first SIGINT let the first repeat bypass sync.
+Instead, during **every** shutdown, including `slopctl reboot` and
+`slopctl poweroff`, read signalfd during stop waits.
+The original 500 ms quiet interval alone missed keyboards with slower
+repeats. See slopinit-011 for the additional release check.
+Once armed, Ctrl-Alt-Del can interrupt shutdown and lose pending writes.
+
+If services finish before the quiet interval ends, a child in the same
+mount namespace unmounts and syncs while PID 1 keeps reading signals.
+This lets sync start even with a key stuck down and still allows an
+emergency restart if the disk stalls. PID 1 waits for that child before
+the normal reboot. If fork fails or the child fails, PID 1 does the work
+itself; in this fallback a blocked sync can prevent arming.
+
+## slopinit-011 — Verify Delete release before enabling emergency restart (2026-12-30)
+
+A keyboard with a 750 ms initial delay can still be held at the end of
+the 500 ms interval. Keep the interval from slopinit-010 and reset it
+on each SIGINT, including a quick second press. Before enabling immediate
+restart, check the current state of Delete and keypad Delete on every
+capable evdev device and check again for pending SIGINT. Retain the
+`/dev/input` directory descriptor across the lazy detach of `/dev`.
+This needs no input event history. With no keyboard or an incomplete
+scan, retry while shutdown continues. Apply this during rescue cleanup too.
+
+If SIGTERM and SIGINT are both pending, poweroff takes priority. A
+pending shutdown ends the boot start loop before the next unit. During
+shutdown, suppress restarts but keep D-052 failure propagation for units
+that exit before their own stop request. Nested stops continue to service
+the keyboard and never restart a stop already in progress.
+
 ## D-052 — Service readiness, reload reconciliation and required-unit failure policy
 
 - **Date:** 2026-12-05 · **Status:** implemented (Stage 6 #8).

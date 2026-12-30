@@ -33,5 +33,20 @@ $(1): $(2) $(BUILD)/.audit-$(3) $(SLOPINIT_CONTROL_TEST_AUDIT)
 endef
 
 $(eval $(call PID1_TEST,run-test-reboot,tests/slopinit/reboot.sl,slopinit,[test] reboot.sl: the kept REBOOT,reboot))
+$(eval $(call PID1_TEST,run-test-cad,tests/slopinit/cad.sl,slopinit,slopinit: rebooting,reboot))
+run-test-cad: export UNEXPECTED_PATTERN := slopinit: started stall
+$(eval $(call PID1_TEST,run-test-queued-reboot,tests/slopinit/queued-reboot.sl,slopinit,[queue-reboot] queued REBOOT and START,reboot))
+run-test-queued-reboot: export UNEXPECTED_PATTERN := slopinit: started stall
+CAD_TESTS := $(addprefix run-test-cad-,second held slow reboot poweroff sync quiet rescue boot pair deps)
+QEMU_SUITES += run-test-cad-frozen $(CAD_TESTS)
+.PHONY: run-test-cad-frozen $(CAD_TESTS)
+run-test-cad-frozen: $(BUILD)/.audit-slopinit $(SLOPINIT_CONTROL_TEST_AUDIT)
+	@$(PYTHON) scripts/tests/cad-disk.py "$(BUILD)" "$(KERNEL)" frozen
+$(CAD_TESTS): run-test-cad-%: $(BUILD)/.audit-slopinit $(SLOPINIT_CONTROL_TEST_AUDIT)
+	@$(PYTHON) scripts/tests/cad-disk.py "$(BUILD)" "$(KERNEL)" $*
+QEMU_SUITES += run-test-cad-disk
+.PHONY: run-test-cad-disk
+run-test-cad-disk: $(BUILD)/.audit-slopinit
+	@$(PYTHON) scripts/tests/cad-disk.py "$(BUILD)" "$(KERNEL)"
 # A trap of the UBSan build ends PID 1, and the kernel panics.
 $(eval $(call PID1_TEST,run-test-ubsan,tests/slopinit/boot.sl,slopinit-ubsan,[result] boot-test: PASS,poweroff))

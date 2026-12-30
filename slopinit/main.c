@@ -22,6 +22,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "cad.h"
 #include "control.h"
 #include "logfwd.h"
 #include "rescue.h"
@@ -32,11 +33,18 @@
 #define SERVICES_AVAILABLE "/etc/slop/services/available"
 #define SERVICES_ENABLED "/etc/slop/services/enabled"
 
+/* Linux reboot(2) commands absent from this SDK's sys/reboot.h. */
+#define CAD_OFF 0U
+#define CAD_ON 0x89abcdefU
+#define CAD_QUIET_MS 500U
+
 static struct service_table table;
 static int order[SLOP_MAX_SERVICES];
 static int order_count;
 static int signal_fd = -1;
 static int shutting_down;
+static slop_u64 cad_after;
+static int shutdown_request;
 
 static void ensure_dir(const char *path, mode_t mode)
 {
@@ -71,9 +79,9 @@ static void setup_console(void)
             errno != EEXIST)
             slop_log("slopinit: mknod /dev/console failed: errno %d\n", errno);
     }
-    fd = open("/dev/console", O_RDWR | O_NOCTTY);
+    fd = open("/dev/console", O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0)
-        fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY);
+        fd = open("/dev/ttyS0", O_RDWR | O_NOCTTY | O_NONBLOCK);
     if (fd < 0) {
         slop_log("slopinit: no console: errno %d\n", errno);
         return;
@@ -142,11 +150,17 @@ static void setup_signals(void)
         return;
     }
     signal_fd = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (signal_fd < 0)
+    if (signal_fd < 0) {
         slop_log("slopinit: signalfd failed: errno %d\n", errno);
+        return;
+    }
+    /* Linux reboot(2), LINUX_REBOOT_CMD_CAD_OFF: send SIGINT to PID 1
+     * instead of restarting before services stop and filesystems sync. */
+    if (getpid() == 1 && slop_reboot(CAD_OFF) != 0)
+        slop_log("slopinit: cannot disable immediate Ctrl-Alt-Del: errno %d\n", errno);
 }
 
-static void handle_signals(int *shutdown_request)
+static int read_request(void)
 {
     struct signalfd_siginfo info;
 
@@ -157,21 +171,23 @@ static void handle_signals(int *shutdown_request)
             if (errno == EINTR)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return;
+                return 0;
             slop_log("slopinit: signalfd read failed: errno %d\n", errno);
-            return;
+            return 0;
         }
         if (n == 0)
-            return;
+            return 0;
         switch (info.ssi_signo) {
         case SIGTERM:
-            slop_log("slopinit: SIGTERM: poweroff\n");
-            *shutdown_request = 1;
-            break;
-        case SIGINT:
-            slop_log("slopinit: SIGINT: reboot\n");
-            *shutdown_request = 2;
-            break;
+            return 1;
+        case SIGINT: {
+            /* signalfd may deliver SIGINT before a pending SIGTERM.
+             * Preserve poweroff priority without looping on repeats. */
+            sigset_t pending;
+            if (sigpending(&pending) == 0 && sigismember(&pending, SIGTERM) == 1)
+                return 1;
+            return 2;
+        }
         case SIGHUP:
             slop_log("slopinit: SIGHUP ignored (reload is not implemented)\n");
             break;
@@ -181,9 +197,73 @@ static void handle_signals(int *shutdown_request)
             break;
         }
     }
+    return 0;
 }
 
-static void shutdown_system(int command)
+static void handle_signals(void)
+{
+    if (!shutdown_request)
+        shutdown_request = read_request();
+    if (shutdown_request)
+        slop_log("slopinit: %s\n", shutdown_request == 1 ? "SIGTERM: poweroff" : "SIGINT: reboot");
+}
+
+static void begin_shutdown(void)
+{
+    if (shutting_down)
+        return;
+    shutting_down = 1;
+    cad_after = slop_now_ms() + CAD_QUIET_MS;
+    cad_watch_keys();
+}
+
+/* Linux sends SIGINT for each keyboard repeat, with no release event.
+ * Drain repeats during every shutdown, including one requested by slopctl.
+ * The first repeat can arrive later than the quiet interval. Check
+ * the physical key state before giving the keyboard back to the kernel. */
+static void shutdown_signals(void)
+{
+    struct signalfd_siginfo info;
+
+    if (cad_after == 0 || signal_fd < 0)
+        return;
+    /* A signal flood must not keep us from stopping services or syncing. */
+    for (int i = 0; i < 16; i++) {
+        slop_u64 now = slop_now_ms();
+        ssize_t n = read(signal_fd, &info, sizeof info);
+
+        if (n == (ssize_t)sizeof info) {
+            if (info.ssi_signo == SIGINT)
+                cad_after = slop_now_ms() + CAD_QUIET_MS;
+            continue;
+        }
+        if (n < 0 && errno == EAGAIN && now >= cad_after) {
+            if (!cad_keys_released()) {
+                cad_after = now + 50;
+                return;
+            }
+            sigset_t pending;
+            if (sigpending(&pending) != 0 || sigismember(&pending, SIGINT) != 0)
+                return;
+            cad_after = 0;
+            if (getpid() == 1 && slop_reboot(CAD_ON) != 0)
+                slop_log("slopinit: cannot arm emergency Ctrl-Alt-Del: errno %d\n", errno);
+        }
+        return;
+    }
+}
+
+static void rescue_cleanup_tick(void)
+{
+    if (!shutdown_request)
+        shutdown_request = read_request();
+    if (shutdown_request) {
+        begin_shutdown();
+        shutdown_signals();
+    }
+}
+
+static void unmount_and_sync(void)
 {
     /* PID 1 keeps its console descriptors open on /dev/console for the final
      * log lines, which holds devtmpfs busy; detach /dev instead of failing
@@ -200,11 +280,6 @@ static void shutdown_system(int command)
     };
     size_t i;
 
-    shutting_down = 1;
-    slop_log("slopinit: %s: stopping services\n",
-             command == 2 ? "reboot" : "poweroff");
-    supervise_stop_all(&table, order, order_count);
-    control_close();
     for (i = 0; i < sizeof mount_points / sizeof mount_points[0]; i++) {
         if (umount2(mount_points[i].path, mount_points[i].flags) != 0 &&
             errno != EINVAL && errno != ENOENT)
@@ -212,12 +287,67 @@ static void shutdown_system(int command)
                      mount_points[i].path, errno);
     }
     sync();
+}
+
+/* A quick stop can finish while Delete is still repeating. Start the
+ * filesystem work immediately, keeping PID 1 free to read repeats even
+ * if the disk stalls. The child shares our mount namespace. */
+static void finish_filesystems(void)
+{
+    shutdown_signals();
+    if (cad_after == 0 || signal_fd < 0) {
+        unmount_and_sync();
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        unmount_and_sync();
+        _exit(0);
+    }
+    if (pid < 0) {
+        slop_log("slopinit: fork for sync failed: errno %d\n", errno);
+        unmount_and_sync();
+        return;
+    }
+    for (;;) {
+        int status;
+        pid_t done = waitpid(pid, &status, cad_after ? WNOHANG : 0);
+
+        if (done == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0)
+            return;
+        if (done < 0 && errno == EINTR)
+            continue;
+        if (done != 0) {
+            slop_log("slopinit: sync child failed; retrying in PID 1\n");
+            unmount_and_sync();
+            return;
+        }
+        struct pollfd signals = { .fd = signal_fd, .events = POLLIN };
+        slop_u64 now = slop_now_ms();
+        int timeout = cad_after > now ? (int)(cad_after - now) : 0;
+        if (poll(&signals, 1, timeout) < 0 && errno != EINTR)
+            slop_log("slopinit: poll during sync failed: errno %d\n", errno);
+        shutdown_signals();
+    }
+}
+
+static void shutdown_system(int command)
+{
+    begin_shutdown();
+    slop_log("slopinit: %s: stopping services\n",
+             command == 2 ? "reboot" : "poweroff");
+    /* Send the request and the reason while the journal is still running. */
+    logfwd_flush();
+    supervise_stop_all(&table, order, order_count, shutdown_signals);
+    control_close();
+    finish_filesystems();
     slop_log("slopinit: %s\n", command == 2 ? "rebooting" : "powering off");
     (void)slop_reboot(command == 2 ? SLOP_REBOOT_RESTART : SLOP_REBOOT_POWER_OFF);
     slop_log("slopinit: reboot(2) failed: errno %d\n", errno);
     for (;;) {
         struct timespec ts = { 1, 0 };
 
+        shutdown_signals();
         (void)nanosleep(&ts, NULL);
     }
 }
@@ -233,7 +363,6 @@ static void log_load_errors(void)
 int main(int argc, char **argv)
 {
     struct control_context control;
-    int shutdown_request = 0;
     int control_socket;
     int i;
 
@@ -271,8 +400,8 @@ int main(int argc, char **argv)
      * repair a broken /etc/passwd, /etc/group or /etc/shadow (D-077). A SIGTERM or
      * SIGINT sent to PID 1 from that shell powers off or reboots without units. */
     if (rescue_requested()) {
-        rescue_run();
-        handle_signals(&shutdown_request);
+        rescue_run(rescue_cleanup_tick);
+        handle_signals();
         if (shutdown_request != 0)
             shutdown_system(shutdown_request);
         logfwd_flush();
@@ -294,6 +423,9 @@ int main(int argc, char **argv)
         slop_log("slopinit: control socket unavailable\n");
 
     (void)supervise_start_enabled(&table, order, order_count);
+    handle_signals();
+    if (shutdown_request != 0)
+        shutdown_system(shutdown_request);
     slop_log("slopinit: boot complete (%d unit(s))\n", table.count);
 
     while (!shutting_down) {
@@ -379,22 +511,13 @@ int main(int argc, char **argv)
         for (i = 0; i < count; i++) {
             if (fds[i].revents == 0)
                 continue;
-            if (indexes[i] == -2) {
+            if (indexes[i] == -2 || (indexes[i] < 0 && fds[i].fd == control_socket)) {
                 control_handle(&control);
-                if (control.shutdown_request != 0) {
+                if (control.shutdown_request != 0)
                     shutdown_request = control.shutdown_request;
-                    control.shutdown_request = 0;
-                }
             } else if (indexes[i] < 0) {
-                if (fds[i].fd == control_socket) {
-                    control_handle(&control);
-                    if (control.shutdown_request != 0) {
-                        shutdown_request = control.shutdown_request;
-                        control.shutdown_request = 0;
-                    }
-                } else if (fds[i].fd == signal_fd) {
-                    handle_signals(&shutdown_request);
-                }
+                if (fds[i].fd == signal_fd)
+                    handle_signals();
             } else if (indexes[i] < table.count) {
                 struct service *svc = &table.services[indexes[i]];
 
@@ -408,12 +531,14 @@ int main(int argc, char **argv)
                         supervise_read(svc);
                 }
             }
+            /* Once signalfd consumes SIGINT, a synchronous START cannot see
+             * it in sigpending(). Do not dispatch another client or timer. */
+            if (shutdown_request != 0)
+                shutdown_system(shutdown_request);
         }
         supervise_reap(&table, shutting_down);
         supervise_timers(&table, shutting_down);
         logfwd_flush();
-        if (shutdown_request != 0)
-            shutdown_system(shutdown_request);
     }
     return 0;
 }

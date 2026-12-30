@@ -1258,6 +1258,68 @@ static void test_reload_planning(void)
           "reload action names are stable");
 }
 
+/* A running unit whose new file is wrong goes on, and a unit whose file is repaired is started. */
+static void test_reload_wrong_file(void)
+{
+    static struct service_table old;
+    static struct service_table fresh;
+    struct reload_plan plan;
+    int order[SLOP_MAX_SERVICES];
+    struct service *svc;
+
+    clear_tree();
+    make_tree();
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\narg = one\n");
+    write_text(AVAILABLE "/change.conf", "exec = /bin/change\n");
+    write_text(AVAILABLE "/disable.conf", "exec = /bin/disable\n");
+    write_text(AVAILABLE "/drop.conf", "exec = /bin/drop\n");
+    write_text(AVAILABLE "/bad.conf", "exec = bad\n");
+    link_unit("keep");
+    link_unit("change");
+    link_unit("disable");
+    link_unit("bad");
+    (void)service_load(&old, AVAILABLE, ENABLED);
+    (void)service_order(&old, order, SLOP_MAX_SERVICES);
+    old.services[service_find(&old, "keep")].state = SERVICE_RUNNING;
+    old.services[service_find(&old, "keep")].pid = 101;
+    old.services[service_find(&old, "change")].state = SERVICE_RUNNING;
+    old.services[service_find(&old, "change")].pid = 102;
+
+    write_text(AVAILABLE "/keep.conf", "exec = /bin/keep\narg = two\nrestrat = no\n");
+    write_text(AVAILABLE "/change.conf", "exec = /bin/change\nuser = slopinit-no-such-user\n");
+    write_text(AVAILABLE "/disable.conf", "exec = disable\n");
+    write_text(AVAILABLE "/bad.conf", "exec = /bin/bad\n");
+    (void)unlink(AVAILABLE "/drop.conf");
+    (void)service_load(&fresh, AVAILABLE, ENABLED);
+    (void)service_order(&fresh, order, SLOP_MAX_SERVICES);
+    reload_keep_running_definitions(&fresh, &old, "change");
+    check(!fresh.services[service_find(&fresh, "keep")].kept &&
+              fresh.services[service_find(&fresh, "change")].kept,
+          "RELOAD NAME keeps only the definition of NAME");
+    reload_keep_running_definitions(&fresh, &old, NULL);
+    check(reload_plan_all(&old, &fresh, &plan) == 0, "a plan with wrong files builds");
+
+    svc = &fresh.services[service_find(&fresh, "keep")];
+    expect_action(&plan, "keep", RELOAD_UNCHANGED,
+                  "a running unit with a wrong file is left alone");
+    check(svc->kept && !service_is_broken(svc) && strcmp(svc->args[0], "one") == 0 &&
+              svc->pid == 0 && svc->out_fd == -1,
+          "it has its old definition, without the state");
+    check(strcmp(service_reason(svc), AVAILABLE "/keep.conf:3: unknown key 'restrat'; "
+                                      "the old definition stays in force") == 0,
+          "and the reason names the mistake");
+    svc = &fresh.services[service_find(&fresh, "change")];
+    expect_action(&plan, "change", RELOAD_UNCHANGED,
+                  "a running unit whose user is gone is left alone");
+    check(service_is_broken(svc) && supervise_start(&fresh, svc, 0) == -1,
+          "but it is not started again");
+    svc = &fresh.services[service_find(&fresh, "disable")];
+    check(!svc->kept && svc->config_error, "a stopped unit gets no old definition");
+    expect_action(&plan, "bad", RELOAD_START, "a unit whose file was repaired is started");
+    expect_action(&plan, "drop", RELOAD_REMOVED, "a unit that lost its file is removed");
+    check(unlink(ENABLED "/bad.conf") == 0, "the link of the test unit is removed");
+}
+
 /*
  * Required-unit recursion (#59) on a hand-built table. fake_start stands in for
  * supervise_start so nothing forks: it marks the unit running and records the order.
@@ -1456,6 +1518,7 @@ int main(void)
     test_identity_definition();
     test_group_snapshot_reload();
     test_reload_planning();
+    test_reload_wrong_file();
     test_requires_depth();
     test_requires_depth_dependents();
     clear_tree();

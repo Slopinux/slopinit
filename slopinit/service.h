@@ -90,6 +90,8 @@ struct service {
     int config_error;
     char problem[SLOP_REASON_MAX]; /* what is wrong in its file, or empty */
     int cycle;
+    int identity_error;     /* the user or group cannot be resolved */
+    int kept;               /* the file is wrong since a reload; this is the definition before */
     int console;            /* SERVICE_CONSOLE_NO, _YES or _INTERACTIVE */
     char tty[SLOP_TTY_MAX]; /* "ttyN" for console = interactive, or empty */
     int has_tty;
@@ -145,6 +147,9 @@ int service_find(const struct service_table *table, const char *name);
 int service_order(struct service_table *table, int *order, int max);
 
 const char *service_state_name(enum service_state state);
+
+/* True when the unit may not be started. */
+int service_is_broken(const struct service *svc);
 
 /* True when the unit has a live process or is being started, stopped or restarted. */
 int service_is_active(const struct service *svc);

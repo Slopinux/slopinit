@@ -399,3 +399,15 @@ without dispatching more control requests or starting new services.
 - **`RELOAD`:** a unit that is enabled and has a wrong file is `failed`. If it is disabled, the reason stands
   behind `unchanged`, because nothing that should run is affected.
 - **Changed:** `START` of a `oneshot` that ends with an error is now `ERR`. Before, it was `OK`.
+
+## slopinit-004 — A wrong file does not stop a running unit at a reload
+
+- **Date:** 2026-12-30 · **Status:** implemented; changes D-052.
+- **Problem:** `RELOAD` took a file with a mistake for a changed definition. A typing error in the file of a
+  login ended the session of the person who made it, and the login did not come back.
+- **Choice:** a running unit whose new file is wrong keeps its process and its old definition, also for later
+  restarts, until a reload finds a right file. `RELOAD` reports it as `failed` with the reason.
+- **Users:** if the new file or the account database gives no valid user or group, the process goes on, but the unit is not
+  started again after its end. A service never starts with an identity that cannot be resolved now.
+- **Repaired files:** an enabled unit that could not start because of its file is started when a reload finds it right.
+- **Removed files:** a running unit is `stopped` as before. One without a process is now `removed`, not `unchanged`.

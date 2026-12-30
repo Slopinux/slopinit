@@ -60,6 +60,46 @@ int reload_keep_running_groups(struct service_table *fresh,
     return kept_count;
 }
 
+void reload_keep_running_definitions(struct service_table *fresh,
+                                     const struct service_table *old, const char *only)
+{
+    int i;
+
+    for (i = 0; i < fresh->count; i++) {
+        struct service *svc = &fresh->services[i];
+        char problem[SLOP_REASON_MAX];
+        int enabled = svc->enabled;
+        int identity_error = svc->identity_error;
+        int old_index;
+
+        if (!svc->config_error || (only != NULL && strcmp(svc->name, only) != 0))
+            continue;
+        old_index = service_find(old, svc->name);
+        if (old_index < 0 || old->services[old_index].config_error ||
+            !service_is_active(&old->services[old_index]))
+            continue;
+        memcpy(problem, svc->problem, sizeof problem);
+        *svc = old->services[old_index];
+        svc->enabled = enabled;
+        svc->identity_error = identity_error;
+        svc->kept = 1;
+        (void)snprintf(svc->problem, sizeof svc->problem, "%.*s; the old definition stays in force",
+                       (int)sizeof svc->problem - 40, problem);
+        /* Only the definition: the caller carries the state over, or starts the unit anew. */
+        svc->state = SERVICE_STOPPED;
+        svc->pid = 0;
+        svc->notify_fd = -1;
+        svc->notify_peer = -1;
+        svc->notify_used = 0;
+        svc->restart_at_ms = 0;
+        svc->restart_attempts = 0;
+        svc->out_fd = -1;
+        svc->err_fd = -1;
+        svc->out_len = 0;
+        svc->err_len = 0;
+    }
+}
+
 static int add_entry(struct reload_plan *plan, const char *name,
                      enum reload_action action)
 {
@@ -82,6 +122,9 @@ static enum reload_action decide(const struct service *old,
         return RELOAD_START;
     if (!old->enabled)
         return service_is_active(old) ? RELOAD_RESTART : RELOAD_START;
+    /* It could not be started because of its file, and now the file is right. */
+    if (old->config_error && !fresh->config_error && !service_is_active(old))
+        return RELOAD_START;
     if (!service_definition_equal(old, fresh))
         return service_is_active(old) ? RELOAD_RESTART : RELOAD_UNCHANGED;
     return RELOAD_UNCHANGED;
@@ -168,7 +211,7 @@ int reload_plan_all(const struct service_table *old,
         if (service_find(fresh, svc->name) >= 0)
             continue;
         if (add_entry(plan, svc->name,
-                      service_is_active(svc) ? RELOAD_STOP : RELOAD_UNCHANGED) != 0)
+                      service_is_active(svc) ? RELOAD_STOP : RELOAD_REMOVED) != 0)
             return -1;
     }
     return push_cascades(old, fresh, plan);
@@ -208,6 +251,8 @@ const char *reload_action_name(enum reload_action action)
         return "stop";
     case RELOAD_RESTART:
         return "restart";
+    case RELOAD_REMOVED:
+        return "remove";
     }
     return "unknown";
 }

@@ -160,3 +160,27 @@ state typo failed
 if slopctl status now-unit | grep -q -F reason=; then
     fail "a reason although nothing is wrong: $(slopctl status now-unit)"
 fi
+
+# A mistake in the file of a running service must not stop it.
+printf 'exec = /bin/sleep\narg = 3600\nstop_timeout = 1\n' >"$units/session.conf"
+slopctl reload >/tmp/reload
+slopctl enable --now session
+pid=$(slopctl status session | grep -F pid=)
+says() {
+    slopctl reload ${3+"$3"} >/tmp/reload || true
+    grep -q -F "session	$1$2" /tmp/reload || fail "reload does not say '$1$2': $(cat /tmp/reload)"
+}
+echo 'restrat = no' >>"$units/session.conf"
+mistake="	$units/session.conf:4: unknown key 'restrat'; the old definition stays in force"
+says failed "$mistake" session
+says failed "$mistake"
+[ "$(slopctl status session | grep -F pid=)" = "$pid" ] || fail "a wrong file stops the service"
+state session running
+slopctl status session | grep -q -F "reason=$units/session.conf:4:" || fail "no reason: $(slopctl status session)"
+printf 'exec = /bin/sleep\narg = 3600\nstop_timeout = 1\n' >"$units/session.conf"
+says unchanged ""
+[ "$(slopctl status session | grep -F pid=)" = "$pid" ] || fail "the repaired file stops the service"
+rm "$units/session.conf" "$units/typo.conf"
+says stopped "	it has no file any more"
+grep -q -F "typo	removed" /tmp/reload || fail "typo is not removed: $(cat /tmp/reload)"
+rm /etc/slop/services/enabled/session.conf

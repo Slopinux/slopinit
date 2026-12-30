@@ -334,7 +334,7 @@ static int reload_apply(struct control_context *context,
         if (entry == NULL ||
             (entry->action != RELOAD_START && entry->action != RELOAD_RESTART))
             continue;
-        if (!svc->enabled || svc->config_error || svc->cycle) {
+        if (!svc->enabled || service_is_broken(svc)) {
             entry->failed = 1;
             svc->state = SERVICE_FAILED;
             continue;
@@ -373,6 +373,8 @@ static const char *reload_result_name(const struct reload_entry *entry)
         return "restarted";
     case RELOAD_UNCHANGED:
         return "unchanged";
+    case RELOAD_REMOVED:
+        return "removed";
     }
     return "unknown";
 }
@@ -391,7 +393,8 @@ static void log_kept_group_snapshot(void *context, const char *name,
  * From the reloaded definitions a unit gets one of: started (new or newly enabled),
  * stopped (disabled or removed), restarted (running definition changed, or an active
  * dependent of one; a change to a stopped unit only updates its definition) or
- * unchanged. NAME restricts the whole reconciliation to that unit and is rejected
+ * unchanged, or removed (it had no process and has no file any more). A running unit whose new file is
+ * wrong keeps running with its old definition and is reported as failed. NAME restricts the whole reconciliation to that unit and is rejected
  * for an unknown or disabled name.
  */
 static void handle_reload(struct control_context *context, const char *name,
@@ -416,6 +419,7 @@ static void handle_reload(struct control_context *context, const char *name,
                  fresh_table.errors);
     (void)reload_keep_running_groups(&fresh_table, context->table, name,
                                      log_kept_group_snapshot, NULL);
+    reload_keep_running_definitions(&fresh_table, context->table, name);
     memset(&plan, 0, sizeof plan);
     if (name == NULL) {
         if (reload_plan_all(context->table, &fresh_table, &plan) != 0) {
@@ -443,13 +447,13 @@ static void handle_reload(struct control_context *context, const char *name,
     for (i = 0; i < plan.count; i++) {
         struct reload_entry *entry = &plan.entries[i];
         int index = service_find(context->table, entry->name);
-        const char *reason = "";
+        const char *reason = "it has no file any more";
 
         if (index >= 0) {
             const struct service *svc = &context->table->services[index];
 
             /* A file with an error matters only if the unit is wanted; else it is just told. */
-            if (svc->enabled && svc->config_error)
+            if (svc->enabled && (svc->config_error || svc->kept))
                 entry->failed = 1;
             reason = entry->failed ? service_reason(svc) : svc->problem;
         }

@@ -33,7 +33,8 @@
  *   name=, state=, enabled=yes|no, pid=, exit=, description=
  *   and reason=, if there is one: why the unit failed or what is wrong in its file
  * and of RELOAD, separated by a tab, one for each unit:
- *   <name> started|stopped|restarted|unchanged|failed [<reason>]
+ *   <name> started|stopped|restarted|unchanged|failed|removed [<reason>]
+ * A running unit whose new file is wrong is failed there, but it goes on with its old definition.
  * pid is 0 for a unit that does not run, and exit is a wait status. state is stopped,
  * starting, running, exited, failed, restarting or stopping.
  *

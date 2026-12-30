@@ -11,7 +11,8 @@ enum reload_action {
     RELOAD_UNCHANGED,
     RELOAD_START,
     RELOAD_STOP,
-    RELOAD_RESTART
+    RELOAD_RESTART,
+    RELOAD_REMOVED      /* the unit has no file any more, and nothing was to stop */
 };
 
 struct reload_entry {
@@ -41,6 +42,15 @@ typedef void (*reload_group_kept_fn)(void *context, const char *name,
 int reload_keep_running_groups(struct service_table *fresh,
                                const struct service_table *old, const char *only,
                                reload_group_kept_fn kept, void *context);
+
+/*
+ * A running unit whose new file is wrong goes on with the definition that it has: put that into
+ * `fresh`, marked `kept` and with the error in `problem`. So a mistake never stops a service. If the new
+ * file names a user or group that does not exist, the unit is not started again after its end. `only` is
+ * as above. Call it after service_order and before planning.
+ */
+void reload_keep_running_definitions(struct service_table *fresh,
+                                     const struct service_table *old, const char *only);
 
 /*
  * Build a reconciliation plan. The `fresh` table must already have been ordered

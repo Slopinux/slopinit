@@ -33,7 +33,8 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   `make run-test-sdk` runs the first of them. `tests/slopinit/boot.sl` checks the mounts, `slopinit-control-test` (the next
   item), a `notify` unit that says it is ready and one that does not, the restart after a failure,
   `requires` and `after`, that a stopped service has no process, and the reason in the answers for wrong
-  files and failed starts, with the older `slopctl` of the SDK. `tests/slopinit/reboot.sl` sends the
+  files and failed starts, with the older `slopctl` of the SDK, and that a mistake in the file of a running
+  unit does not stop it at a reload. `tests/slopinit/reboot.sl` sends the
   kept `REBOOT`, and the machine must restart. `run-test-ubsan` is `boot.sl` again with `slopinit-ubsan` as
   PID 1, where undefined behaviour ends in a kernel panic.
 - `boot-test-slopinit` and `run-test-ubsan` stop a service that writes 128 KiB

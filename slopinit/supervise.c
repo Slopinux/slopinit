@@ -867,11 +867,11 @@ int supervise_start(struct service_table *table, struct service *svc,
     /* An interactive unit talks to the console directly: no pipes, nothing to forward. */
     const int interactive = svc->console == SERVICE_CONSOLE_INTERACTIVE;
 
-    if (svc->config_error || svc->cycle)
-        return -1;
     if (svc->pid > 0)
         return 0;
     svc->failure[0] = '\0';
+    if (service_is_broken(svc))
+        return -1;
     out[0] = out[1] = err[0] = err[1] = -1;
     if (notify_prepare(svc) != 0) {
         svc->state = SERVICE_FAILED;
@@ -1099,7 +1099,7 @@ static int start_unit_depth(struct service_table *table, int index,
     if (index < 0 || index >= table->count)
         return -1;
     svc = &table->services[index];
-    if (svc->config_error || svc->cycle)
+    if (service_is_broken(svc))
         return -1;
     if (svc->pid > 0 || svc->state == SERVICE_RUNNING)
         return 0;
@@ -1178,7 +1178,7 @@ int supervise_start_enabled(struct service_table *table, const int *order,
 
         if (!svc->enabled)
             continue;
-        if (svc->config_error || svc->cycle) {
+        if (service_is_broken(svc)) {
             failures++;
             continue;
         }

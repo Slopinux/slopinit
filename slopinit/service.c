@@ -545,8 +545,10 @@ static int parse_unit(struct service *svc, const char *path,
         set_error(table, svc, "%s: group requires user", path);
         return -1;
     }
-    if (resolve_identity(svc, path, table) != 0)
+    if (resolve_identity(svc, path, table) != 0) {
+        svc->identity_error = 1;
         return -1;
+    }
 
     return 0;
 }
@@ -846,6 +848,11 @@ int service_order(struct service_table *table, int *order, int max)
         }
     }
     return count;
+}
+
+int service_is_broken(const struct service *svc)
+{
+    return svc->config_error || svc->cycle || svc->identity_error;
 }
 
 int service_is_active(const struct service *svc)

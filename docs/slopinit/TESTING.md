@@ -35,6 +35,11 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   `requires` and `after`, and that a stopped service has no process. `tests/slopinit/reboot.sl` sends the
   kept `REBOOT`, and the machine must restart. `run-test-ubsan` is `boot.sl` again with `slopinit-ubsan` as
   PID 1, where undefined behaviour ends in a kernel panic.
+- `boot-test-slopinit` and `run-test-ubsan` stop a service that writes 128 KiB
+  to each output pipe after SIGTERM before creating its state marker.
+  `run-test-queued-reboot` queues separate REBOOT and START clients while
+  PID 1 waits for a oneshot. Require both requests, no start of the stalled
+  unit and a kernel reboot.
 - `run-test-cad` checks the kernel setting and a SIGINT reboot. While PID 1
   waits for a oneshot, that unit queues START for another oneshot with no
   start timeout and sends SIGINT. Starting the queued unit fails the test.

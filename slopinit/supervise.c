@@ -17,7 +17,6 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "logfwd.h"
@@ -27,16 +26,6 @@
 #include "util.h"
 
 #define NOTIFY_DIR "/run/slop/notify"
-
-static void sleep_ms(unsigned int ms)
-{
-    struct timespec req;
-
-    req.tv_sec = (time_t)(ms / 1000U);
-    req.tv_nsec = (long)(ms % 1000U) * 1000000L;
-    while (nanosleep(&req, &req) != 0 && errno == EINTR)
-        ;
-}
 
 static void emit(struct service *svc, const char *stream, const char *data,
                  size_t len)
@@ -670,8 +659,8 @@ void supervise_reap(struct service_table *table, int shutting_down)
 }
 
 /*
- * Drain every ready service pipe. Used while a oneshot is waited for, so another
- * service that fills a pipe does not stall (Stage 3 #8).
+ * Drain every ready service pipe during synchronous start and stop waits.
+ * A terminating service may need to finish a blocking write before saving state.
  */
 static void drain_all_outputs(struct service_table *table, int timeout)
 {
@@ -979,7 +968,7 @@ int supervise_stop(struct service_table *table, struct service *svc)
     while (svc->pid > 0 && slop_now_ms() < deadline) {
         supervise_reap(table, 0);
         if (svc->pid > 0)
-            sleep_ms(10);
+            drain_all_outputs(table, 10);
     }
     if (svc->pid <= 0)
         return 0;
@@ -990,7 +979,7 @@ int supervise_stop(struct service_table *table, struct service *svc)
     while (svc->pid > 0 && slop_now_ms() < kill_deadline) {
         supervise_reap(table, 0);
         if (svc->pid > 0)
-            sleep_ms(10);
+            drain_all_outputs(table, 10);
     }
     if (svc->pid > 0) {
         slop_log("slopinit: %s is still present after SIGKILL\n", svc->name);

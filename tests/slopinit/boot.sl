@@ -45,6 +45,14 @@ restart = no
 stop_timeout = 1
 console = no
 END
+cat >"$units/stop-output.conf" <<'END'
+exec = /bin/slopinit-control-test
+arg = stop-output
+type = notify
+restart = no
+stop_timeout = 2
+console = no
+END
 cat >"$units/ready.conf" <<'END'
 description = Says that it is ready
 exec = /bin/slopinit-control-test
@@ -93,6 +101,10 @@ echo 'echo second >>/tmp/order' >/tmp/second.sl
 slopctl reload >/tmp/reload || fail "reload: $(cat /tmp/reload)"
 
 slopinit-control-test || fail "a kept request"
+
+slopctl start stop-output
+slopctl stop stop-output
+[ -f /tmp/stop-saved ] || fail "blocked on stdout or stderr during stop"
 
 slopctl start ready
 state ready running

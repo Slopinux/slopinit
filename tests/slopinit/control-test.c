@@ -7,6 +7,8 @@
  *        slopinit-control-test reboot    the kept REBOOT, and wait for the end
  */
 #include <signal.h>
+#include <fcntl.h>
+#include <sys/signalfd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,10 +64,48 @@ static int send_ready(void)
     return sent;
 }
 
+/* Write more than a pipe can hold after SIGTERM, before saving state. */
+static int stop_output(void)
+{
+    sigset_t set;
+    struct signalfd_siginfo info;
+    char data[4096];
+    int fd;
+
+    if (sigemptyset(&set) != 0 || sigaddset(&set, SIGTERM) != 0 ||
+        sigprocmask(SIG_BLOCK, &set, NULL) != 0)
+        return 1;
+    fd = signalfd(-1, &set, SFD_CLOEXEC);
+    if (fd < 0 || send_ready() != 0 ||
+        read(fd, &info, sizeof info) != (ssize_t)sizeof info ||
+        info.ssi_signo != SIGTERM || close(fd) != 0)
+        return 1;
+    memset(data, 'x', sizeof data);
+    data[sizeof data - 1] = '\n';
+    for (int i = 0; i < 32; i++) {
+        if (write(1, data, sizeof data) != (ssize_t)sizeof data ||
+            write(2, data, sizeof data) != (ssize_t)sizeof data)
+            return 1;
+    }
+    fd = open("/tmp/stop-saved", O_CREAT | O_EXCL | O_WRONLY, 0600);
+    return fd < 0 || close(fd) != 0;
+}
+
 int main(int argc, char **argv)
 {
     char answer[64];
 
+    if (argc == 2 && strcmp(argv[1], "stop-output") == 0)
+        return stop_output();
+    if (argc == 2 && strcmp(argv[1], "queue-reboot") == 0) {
+        /* Both connections wait in the accept queue while PID 1 waits
+         * for this oneshot. Keep REBOOT first. */
+        int reboot = queue_request(KEPT_REBOOT);
+        int start = queue_request("START stall\n");
+        if (reboot < 0 || start < 0 || close(reboot) != 0 || close(start) != 0)
+            return 1;
+        return printf("queued REBOOT and START\n") < 0;
+    }
     if (argc == 2 && strcmp(argv[1], "cad") == 0) {
         /* PID 1 is waiting for this oneshot, so both events will be
          * pending when it returns to the main poll loop. */

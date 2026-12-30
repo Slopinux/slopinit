@@ -179,6 +179,9 @@ for shell exit.
 Once PID 1 reads a shutdown request it proceeds directly to shutdown.
 After signalfd consumes SIGINT a later synchronous START in the same poll
 batch cannot see it in `sigpending` and could wait indefinitely.
+During each stop wait, poll the service output pipes instead of sleeping.
+The bounded reads let SIGTERM handlers finish logging before saving data
+without dispatching more control requests or starting new services.
 
 ## D-052 — Service readiness, reload reconciliation and required-unit failure policy
 

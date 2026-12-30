@@ -950,7 +950,8 @@ static void signal_service(struct service *svc, int sig)
         (void)kill(svc->pid, sig);
 }
 
-int supervise_stop(struct service_table *table, struct service *svc)
+static int stop_service(struct service_table *table, struct service *svc,
+                        void (*shutdown_tick)(void))
 {
     slop_u64 deadline;
     slop_u64 kill_deadline;
@@ -966,7 +967,9 @@ int supervise_stop(struct service_table *table, struct service *svc)
     signal_service(svc, SIGTERM);
     deadline = slop_now_ms() + svc->stop_timeout_ms;
     while (svc->pid > 0 && slop_now_ms() < deadline) {
-        supervise_reap(table, 0);
+        if (shutdown_tick)
+            shutdown_tick();
+        supervise_reap(table, shutdown_tick != NULL);
         if (svc->pid > 0)
             drain_all_outputs(table, 10);
     }
@@ -977,7 +980,9 @@ int supervise_stop(struct service_table *table, struct service *svc)
     signal_service(svc, SIGKILL);
     kill_deadline = slop_now_ms() + 2000U;
     while (svc->pid > 0 && slop_now_ms() < kill_deadline) {
-        supervise_reap(table, 0);
+        if (shutdown_tick)
+            shutdown_tick();
+        supervise_reap(table, shutdown_tick != NULL);
         if (svc->pid > 0)
             drain_all_outputs(table, 10);
     }
@@ -986,6 +991,11 @@ int supervise_stop(struct service_table *table, struct service *svc)
         return -1;
     }
     return 0;
+}
+
+int supervise_stop(struct service_table *table, struct service *svc)
+{
+    return stop_service(table, svc, NULL);
 }
 
 void supervise_timers(struct service_table *table, int shutting_down)
@@ -1263,7 +1273,8 @@ int supervise_stop_unit(struct service_table *table, int index)
     return supervise_stop(table, &table->services[index]);
 }
 
-void supervise_stop_all(struct service_table *table, const int *order, int count)
+void supervise_stop_all(struct service_table *table, const int *order, int count,
+                        void (*shutdown_tick)(void))
 {
     int i;
 
@@ -1273,7 +1284,7 @@ void supervise_stop_all(struct service_table *table, const int *order, int count
         svc->manual_stop = 1;
         if (svc->pid > 0 || svc->state == SERVICE_RUNNING ||
             svc->state == SERVICE_STARTING) {
-            (void)supervise_stop(table, svc);
+            (void)stop_service(table, svc, shutdown_tick);
         }
     }
 }

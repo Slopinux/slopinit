@@ -33,8 +33,9 @@ int supervise_stop(struct service_table *table, struct service *svc);
 /* Stop a unit and every unit that requires it, in reverse dependency order. */
 int supervise_stop_unit(struct service_table *table, int index);
 
-/* Stop all units in reverse topological order for shutdown. */
-void supervise_stop_all(struct service_table *table, const int *order, int count);
+/* Stop all units in reverse order, servicing shutdown signals during waits. */
+void supervise_stop_all(struct service_table *table, const int *order, int count,
+                        void (*shutdown_tick)(void));
 
 /* Reap every child and update known units; unknown children are logged as orphans. */
 void supervise_reap(struct service_table *table, int shutting_down);

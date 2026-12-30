@@ -191,12 +191,24 @@ would block. Keep forwarding to the journal and attempt a non-blocking
 flush before stopping the logger. Interactive services and rescue still
 open their own blocking tty descriptors.
 
-After PID 1 receives a kernel SIGINT (sender PID 0), arm the kernel's
-immediate restart for a second Ctrl-Alt-Del. This lets the operator
-interrupt a stalled stop or sync even when PID 1 cannot read signals.
-This emergency action risks losing pending writes. A userspace SIGINT,
-`slopctl reboot` or a poweroff request does not arm it, so a first key
-press in those cases cannot bypass sync.
+The emergency restart policy is superseded by slopinit-010.
+
+## slopinit-010 — Distinguish a held Ctrl-Alt-Del from an emergency restart (2026-12-30)
+
+Linux sends SIGINT for each repeat and no signal on release. Arming
+immediate restart on the first SIGINT let the first repeat bypass sync.
+Instead, during **every** shutdown, including `slopctl reboot` and
+`slopctl poweroff`, read signalfd during stop waits. Arm immediate restart
+after 500 ms without SIGINT. This assumes repeats start and continue
+within that interval. A quicker second press extends the interval too.
+Once armed, Ctrl-Alt-Del can interrupt shutdown and lose pending writes.
+
+If services finish before the quiet interval ends, a child in the same
+mount namespace unmounts and syncs while PID 1 keeps reading signals.
+This lets sync start even with a key stuck down and still allows an
+emergency restart if the disk stalls. PID 1 waits for that child before
+the normal reboot. If fork fails or the child fails, PID 1 does the work
+itself; in this fallback a blocked sync can prevent arming.
 
 ## D-052 — Service readiness, reload reconciliation and required-unit failure policy
 

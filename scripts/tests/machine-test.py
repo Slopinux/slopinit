@@ -285,8 +285,8 @@ def console_lines():
             check(line.encode() in vm.log[at:], f"no line '{line}' at the end")
 
 
-CASES = [console_lines, orphans, power_button, power_key, power_button_in_waits, endless_oneshot, rescue_login, rescue_login_program,
-         no_rescue_login]
+CASES = [console_lines, orphans, power_button, power_key, power_button_in_waits, endless_oneshot, rescue_login,
+         rescue_login_program, no_rescue_login]
 
 
 if __name__ == "__main__":

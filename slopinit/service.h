@@ -119,6 +119,11 @@ struct service {
     unsigned int restart_attempts;
     int out_fd;
     int err_fd;
+    pid_t out_pid;          /* whose output it is, also after the end of the process */
+    int blocked;            /* output waits until the logger has taken some */
+    slop_u64 blocked_since_ms; /* since when the logger is behind with this unit, 0 if it is not */
+    int ended;              /* the process has ended, but not all of its output is read */
+    size_t ended_left;      /* how much of it is still read: another process can go on writing */
     char out_line[SLOP_LINE_MAX];
     size_t out_len;
     char err_line[SLOP_LINE_MAX];

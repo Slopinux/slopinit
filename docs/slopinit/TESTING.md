@@ -38,23 +38,10 @@ The program of the QEMU suites below, `tests/slopinit-selftest/selftest.c`, runs
   reload with more than 64 files must change nothing. A restart must start again what it stopped. Two services show when the pause before a restart grows. `tests/slopinit/reboot.sl` sends the
   kept `REBOOT`, and the machine must restart. `run-test-ubsan` is `boot.sl` again with `slopinit-ubsan` as
   PID 1, where undefined behaviour ends in a kernel panic.
-- `boot-test-slopinit` and `run-test-ubsan` stop a service that writes 128 KiB
-  to each output pipe after SIGTERM before creating its state marker.
-  `run-test-queued-reboot` queues separate REBOOT and START clients while
-  PID 1 waits for a oneshot. Require both requests, no start of the stalled
-  unit and a kernel reboot.
-- `run-test-cad` checks the kernel setting and a SIGINT reboot. While PID 1
-  waits for a oneshot, that unit queues START for another oneshot with no
-  start timeout and sends SIGINT. Starting the queued unit fails the test.
-  `run-test-cad-disk`
-  uses `mke2fs` to make a temporary ext4 disk, writes a file in rescue mode,
-  and starts a foreground script that announces readiness and waits for input.
-  Only then does QEMU send Ctrl-Alt-Del. Before the SIGINT reboot message,
-  PID 1 must report stopping and reaping rescue processes, with a positive
-  count and no wait failure or SIGKILL timeout. The test reads the serial log through
-  EOF, rejects an early return from `read` and requires `reboot: Restarting system`.
-  A panic or poweroff fails the test even on a zero QEMU exit status.
-  A second boot reads the saved file.
+- `make logfwd-test-run` (part of `make check`) runs the journal client against a logger in Python. For bursts it
+  supervises a real process: a logger that is slow for a moment must get every line. With one that
+  hangs, one that crawls and one that is not there for six seconds, the process must wait about two seconds and
+  only once, and the beginning, the end and the note must arrive.
 - `make run-test-machine` (part of `make run-tests`, `scripts/tests/machine-test.py`) boots one image for each
   case that needs more than a script in the machine. `machine-test.py PROGRAM CASE` runs one of them.
   `console_lines`: slopinit writes on the console before the first interactive service and at the shutdown,

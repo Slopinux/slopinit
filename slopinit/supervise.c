@@ -29,6 +29,10 @@
 #define NOTIFY_DIR "/run/slop/notify"
 /* How long the start of a oneshot without a start_timeout holds up everything else. */
 #define ENDLESS_WAIT_MS 30000U
+/* How much is still read of the output of a unit that has ended, if other processes go on writing. */
+#define ENDED_OUTPUT_MAX 262144U
+/* How long a start and the shutdown wait until the logger has the output from before. */
+#define SETTLE_MS 1000U
 /* A run of this length was a good one: the pause before the next start is restart_delay again. */
 #define GOOD_RUN_MS 2000U
 /* restart_delay = 0 means at once, but not without an end: after this many starts the pause grows from
@@ -42,7 +46,7 @@ static void emit(struct service *svc, const char *stream, const char *data,
 {
     if (len == 0)
         return;
-    logfwd_record_identity(svc->name, (int)svc->pid, stream, svc->uid, svc->gid,
+    logfwd_record_identity(svc->name, (int)svc->out_pid, stream, svc->uid, svc->gid,
                            data, len);
     if (svc->console) {
         char prefix[SLOP_NAME_MAX + 4];
@@ -55,77 +59,157 @@ static void emit(struct service *svc, const char *stream, const char *data,
     }
 }
 
-static void feed(struct service *svc, int is_err, const char *data, size_t len)
+/*
+ * May the next line go to the logger? If not, the unit waits, as a program does that writes into a pipe.
+ * But a logger that is only slow must not hold a unit up for longer than one that hangs: after
+ * LOGFWD_PATIENCE_MS the unit goes on and loses output, until the logger has all that waits.
+ */
+static int may_forward(struct service *svc)
+{
+    slop_u64 now = slop_now_ms();
+
+    if (logfwd_room(svc->name)) {
+        if (logfwd_queued(svc->name) == 0)
+            svc->blocked_since_ms = 0;
+        return 1;
+    }
+    /* A unit that is being stopped has only stop_timeout to write its last lines and save its state. */
+    if (svc->state == SERVICE_STOPPING)
+        return 1;
+    if (svc->blocked_since_ms == 0)
+        svc->blocked_since_ms = now;
+    return now - svc->blocked_since_ms >= LOGFWD_PATIENCE_MS;
+}
+
+/* Forward the whole lines of the buffer; with REST also what is behind the last newline. Returns 0 if
+ * the logger has no room for all of them, unless FORCE. */
+static int take_lines(struct service *svc, int is_err, int rest, int force)
 {
     char *line = is_err ? svc->err_line : svc->out_line;
     size_t *used = is_err ? &svc->err_len : &svc->out_len;
-    size_t i;
+    size_t start = 0;
+    int room = 1;
 
-    for (i = 0; i < len; i++) {
-        line[*used] = data[i];
-        (*used)++;
-        if (data[i] == '\n' || *used == SLOP_LINE_MAX) {
-            emit(svc, is_err ? "err" : "out", line, *used);
-            *used = 0;
-        }
+    while (start < *used) {
+        const char *newline = memchr(line + start, '\n', *used - start);
+        size_t length = newline != NULL ? (size_t)(newline - (line + start)) + 1 : *used - start;
+
+        if (newline == NULL && length < SLOP_LINE_MAX && !rest)
+            break;
+        room = force || may_forward(svc);
+        if (!room)
+            break;
+        emit(svc, is_err ? "err" : "out", line + start, length);
+        start += length;
     }
+    *used -= start;
+    memmove(line, line + start, *used);
+    return room;
 }
 
-static void read_one(struct service *svc, int is_err, unsigned int max_chunks)
+enum output {
+    OUTPUT_MORE,    /* there can be more to read now */
+    OUTPUT_NONE,    /* nothing to read now */
+    OUTPUT_BLOCKED, /* the logger has no room */
+    OUTPUT_END      /* closed */
+};
+
+static enum output read_one(struct service *svc, int is_err, unsigned int max_chunks,
+                            int force)
 {
     int *fd = is_err ? &svc->err_fd : &svc->out_fd;
-    char buffer[1024];
+    char *line = is_err ? svc->err_line : svc->out_line;
+    size_t *used = is_err ? &svc->err_len : &svc->out_len;
     unsigned int chunks = 0;
 
-    while (*fd >= 0 && (max_chunks == 0 || chunks < max_chunks)) {
-        ssize_t n = read(*fd, buffer, sizeof buffer);
+    for (;;) {
+        ssize_t n;
 
+        if (!take_lines(svc, is_err, 0, force))
+            return OUTPUT_BLOCKED;
+        if (*fd < 0)
+            return OUTPUT_END;
+        if (chunks == max_chunks)
+            return OUTPUT_MORE;
+        /* There is room: a full buffer is a line. */
+        n = read(*fd, line + *used, SLOP_LINE_MAX - *used);
         if (n > 0) {
-            feed(svc, is_err, buffer, (size_t)n);
+            *used += (size_t)n;
+            svc->ended_left -= (size_t)n < svc->ended_left ? (size_t)n : svc->ended_left;
             chunks++;
             continue;
         }
         if (n < 0 && errno == EINTR)
             continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            return;
+            return OUTPUT_NONE;
         (void)close(*fd);
         *fd = -1;
     }
 }
 
-void supervise_read(struct service *svc)
+static void close_one(struct service *svc, int is_err)
 {
-    /* Bounded: a writer that never pauses must not starve the main poll loop. */
-    read_one(svc, 0, 16);
-    read_one(svc, 1, 16);
+    int *fd = is_err ? &svc->err_fd : &svc->out_fd;
+
+    if (*fd >= 0)
+        (void)close(*fd);
+    *fd = -1;
 }
 
-static void flush_line(struct service *svc, int is_err)
+void supervise_read(struct service *svc)
 {
-    char *line = is_err ? svc->err_line : svc->out_line;
-    size_t *used = is_err ? &svc->err_len : &svc->out_len;
+    int open = 0;
+    int is_err;
 
-    if (*used > 0) {
-        emit(svc, is_err ? "err" : "out", line, *used);
-        *used = 0;
+    svc->blocked = 0;
+    for (is_err = 0; is_err < 2; is_err++) {
+        /* Bounded: a writer that never pauses must not starve the main poll loop. */
+        enum output output = read_one(svc, is_err, 16, 0);
+
+        if (svc->ended && output != OUTPUT_BLOCKED &&
+            (output != OUTPUT_MORE || svc->ended_left == 0)) {
+            /* That was all of the process that has ended. */
+            if (take_lines(svc, is_err, 1, 0))
+                close_one(svc, is_err);
+            else
+                output = OUTPUT_BLOCKED;
+        }
+        if (output == OUTPUT_BLOCKED)
+            svc->blocked = 1;
+        if (output == OUTPUT_BLOCKED || (is_err ? svc->err_fd : svc->out_fd) >= 0)
+            open = 1;
+    }
+    if (!open)
+        svc->ended = 0;
+}
+
+void supervise_read_blocked(struct service_table *table)
+{
+    static int first;
+    int i;
+
+    /* Another one begins each time, because the first ones can take all the room. */
+    first++;
+    for (i = 0; i < table->count; i++) {
+        struct service *svc = &table->services[(first + i) % table->count];
+
+        if (svc->blocked && may_forward(svc))
+            supervise_read(svc);
     }
 }
 
 void supervise_close_output(struct service *svc)
 {
-    read_one(svc, 0, 256);
-    read_one(svc, 1, 256);
-    flush_line(svc, 0);
-    flush_line(svc, 1);
-    if (svc->out_fd >= 0) {
-        (void)close(svc->out_fd);
-        svc->out_fd = -1;
+    int is_err;
+
+    for (is_err = 0; is_err < 2; is_err++) {
+        (void)read_one(svc, is_err, 256, 1);
+        (void)take_lines(svc, is_err, 1, 1);
+        close_one(svc, is_err);
     }
-    if (svc->err_fd >= 0) {
-        (void)close(svc->err_fd);
-        svc->err_fd = -1;
-    }
+    svc->blocked = 0;
+    svc->ended = 0;
 }
 
 static int make_pipe(int fds[2])
@@ -605,7 +689,11 @@ static void finish_service(struct service_table *table, struct service *svc,
     char text[SLOP_EXIT_TEXT_MAX];
 
     (void)slop_exit_text(text, status);
-    supervise_close_output(svc);
+    /* What the pipes still hold is often the reason of the end. It goes to the logger as fast as that takes
+     * it, while the unit already has its new state. */
+    svc->ended = svc->out_fd >= 0 || svc->err_fd >= 0;
+    svc->ended_left = ENDED_OUTPUT_MAX;
+    supervise_read(svc);
     notify_close(svc);
     svc->pid = 0;
     svc->exit_status = status;
@@ -684,56 +772,65 @@ void supervise_reap(struct service_table *table, int shutting_down)
 }
 
 /*
- * Drain every ready service pipe during synchronous start and stop waits.
- * A terminating service may need to finish a blocking write before saving state.
+ * Drain every ready service pipe into the logger during synchronous start and stop waits, for at most
+ * TIMEOUT ms. A terminating service may need to finish a blocking write before saving state.
  */
 static void drain_all_outputs(struct service_table *table, int timeout)
 {
-    struct pollfd fds[SLOP_MAX_SERVICES * 2];
-    int indexes[SLOP_MAX_SERVICES * 2];
-    int errors[SLOP_MAX_SERVICES * 2];
+    struct pollfd fds[SLOP_MAX_SERVICES * 2 + 1];
+    int indexes[SLOP_MAX_SERVICES * 2 + 1];
     int count = 0;
     int ret;
     int i;
 
     for (i = 0; i < table->count; i++) {
         struct service *svc = &table->services[i];
+        int is_err;
 
-        if (svc->out_fd >= 0) {
-            fds[count].fd = svc->out_fd;
+        for (is_err = 0; is_err < 2 && !svc->blocked; is_err++) {
+            int fd = is_err ? svc->err_fd : svc->out_fd;
+
+            if (fd < 0)
+                continue;
+            fds[count].fd = fd;
             fds[count].events = POLLIN;
             fds[count].revents = 0;
             indexes[count] = i;
-            errors[count] = 0;
-            count++;
-        }
-        if (svc->err_fd >= 0) {
-            fds[count].fd = svc->err_fd;
-            fds[count].events = POLLIN;
-            fds[count].revents = 0;
-            indexes[count] = i;
-            errors[count] = 1;
             count++;
         }
     }
-    ret = poll(fds, (nfds_t)count, timeout);
-    if (ret < 0 && errno != EINTR) {
+    fds[count].fd = logfwd_waiting_fd(); /* poll skips -1 */
+    fds[count].events = POLLOUT;
+    fds[count].revents = 0;
+    ret = poll(fds, (nfds_t)count + 1, timeout);
+    if (ret < 0 && errno != EINTR)
         slop_log("slopinit: poll while draining service output failed: errno %d\n",
                  errno);
-        return;
+    for (i = 0; ret > 0 && i < count; i++) {
+        if (fds[i].revents != 0)
+            supervise_read(&table->services[indexes[i]]);
     }
-    if (ret <= 0)
-        return;
-    for (i = 0; i < count; i++) {
-        struct service *svc;
-        int current;
+    logfwd_flush();
+    supervise_read_blocked(table);
+}
 
-        if (fds[i].revents == 0)
-            continue;
-        svc = &table->services[indexes[i]];
-        current = errors[i] ? svc->err_fd : svc->out_fd;
-        if (current == fds[i].fd)
-            supervise_read(svc);
+/* Wait, but not for long, until the logger has the output of SVC, which has ended; without SVC, until it has
+ * everything that is for it. */
+static void settle_outputs(struct service_table *table, const struct service *svc)
+{
+    slop_u64 deadline = slop_now_ms() + SETTLE_MS;
+
+    while (slop_now_ms() < deadline) {
+        int waiting = svc == NULL && logfwd_waiting_fd() >= 0;
+        int i;
+
+        for (i = 0; i < table->count; i++) {
+            if (table->services[i].ended && (svc == NULL || &table->services[i] == svc))
+                waiting = 1;
+        }
+        if (!waiting)
+            return;
+        drain_all_outputs(table, 20);
     }
 }
 
@@ -756,7 +853,6 @@ static int notify_timeout(struct service_table *table, struct service *svc, int 
         while (svc->pid > 0 && slop_now_ms() < kill_deadline) {
             drain_all_outputs(table, 50);
             supervise_reap(table, 0);
-            logfwd_flush();
         }
     }
     svc->state = SERVICE_FAILED;
@@ -912,6 +1008,10 @@ int supervise_start(struct service_table *table, struct service *svc,
     svc->waiting = 0;
     if (service_is_broken(svc))
         return -1;
+    if (svc->ended) {
+        settle_outputs(table, svc);
+        supervise_close_output(svc);
+    }
     out[0] = out[1] = err[0] = err[1] = -1;
     if (notify_prepare(svc) != 0) {
         svc->state = SERVICE_FAILED;
@@ -970,6 +1070,8 @@ int supervise_start(struct service_table *table, struct service *svc,
     svc->pid = pid;
     svc->out_fd = out[0];
     svc->err_fd = err[0];
+    svc->out_pid = pid;
+    svc->blocked = 0;
     svc->exit_status = 0;
     svc->manual_stop = 0;
     svc->stop_failed = 0;
@@ -1106,7 +1208,7 @@ void supervise_timers(struct service_table *table, int shutting_down)
             start_waiting(table, svc);
         if (svc->state != SERVICE_RESTARTING)
             continue;
-        if (shutting_down || now < svc->restart_at_ms)
+        if (shutting_down || now < svc->restart_at_ms || svc->ended)
             continue;
         for (j = 0; j < svc->requires_count; j++) {
             int dep = service_find(table, svc->requires[j]);
@@ -1403,6 +1505,8 @@ void supervise_stop_all(struct service_table *table, const int *order, int count
         struct service *svc = &table->services[order[i]];
 
         svc->manual_stop = 1;
+        if (svc->pid > 0 && svc->pid == logfwd_logger_pid())
+            settle_outputs(table, NULL);
         if (svc->pid > 0 || svc->state == SERVICE_RUNNING ||
             svc->state == SERVICE_STARTING) {
             (void)supervise_stop(table, svc);

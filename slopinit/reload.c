@@ -97,6 +97,9 @@ void reload_keep_running_definitions(struct service_table *fresh,
         svc->err_fd = -1;
         svc->out_len = 0;
         svc->err_len = 0;
+        svc->blocked = 0;
+        svc->blocked_since_ms = 0;
+        svc->ended = 0;
     }
 }
 

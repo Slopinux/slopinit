@@ -468,3 +468,24 @@ without dispatching more control requests or starting new services.
 - **Without a journal** the lines are not shown either: the installer has none, and its question was the worst case. This
   gives up a part of D-019, by which PID 1 always wrote on the console.
 - **Not changed:** the output of a unit with `console = yes`, because its file asks for it.
+
+## slopinit-009 — What happens to output that comes faster than the journal takes it
+
+- **Date:** 2026-12-30 · **Status:** implemented; changes the burst rule of D-019.
+- **Problem:** what did not fit into a unit's 16 KiB was dropped at once, also with a healthy logger. The last lines,
+  usually the error, were the ones that were lost.
+- **The unit waits:** if its share is full, slopinit leaves the output in the pipe. When the pipe is full too, the
+  unit waits in `write`. slopinit itself never waits: it goes on with everything else, and `poll` tells it
+  when the logger takes more. After the end of a process its pipe is read to the end in the same way, up to 256 KiB.
+- **For at most 2 s:** then the output is dropped again, until the logger has all that waits of this unit. This holds
+  for a logger that is dead, that hangs, and that only crawls. Without the limit, a `sloplog` on a paused
+  terminal could stop every service that writes, because `sloplogd` does nothing else while it answers a reader. A
+  oneshot with much output could reach its `start_timeout`, and a boot would take as long as the disk is slow.
+- **A unit that is being stopped does not wait:** it has only `stop_timeout` to write its last lines and save its
+  state (slopinit-001).
+- **What is dropped:** the middle. The first 8 KiB of what waits stay, and the newest lines. A note in the journal has the
+  number of bytes for each unit.
+- **Total:** units use at most 48 of the 64 KiB while they wait, so slopinit's own lines still have a place.
+- **At a start, a restart and the shutdown** slopinit gives the logger up to 1 s for what is left of the output from before.
+- **With `sloplogd` 0.1.1**, which writes about 100 records a second, a long burst still loses its middle. The version with one
+  `fsync` for many records took bursts of 20,000 lines completely.

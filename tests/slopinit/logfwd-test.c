@@ -137,11 +137,64 @@ fail:
     return 1;
 }
 
+/* A service that writes LINES numbered lines and `last-line`, twice, supervised as in PID 1's main loop. Prints how
+ * long each run took, and waits until the logger has everything. */
+static int burst_mode(const char *program, const char *lines)
+{
+    static struct service_table table;
+    struct service *svc = service_add(&table, "burst");
+    slop_u64 started;
+    int run;
+
+    (void)snprintf(svc->exec, sizeof svc->exec, "%s", program);
+    (void)snprintf(svc->args[0], sizeof svc->args[0], "write");
+    (void)snprintf(svc->args[1], sizeof svc->args[1], "%s", lines);
+    svc->arg_count = 2;
+    svc->restart = RESTART_NO;
+    svc->console = SERVICE_CONSOLE_NO;
+    service_build_argv(svc);
+    logfwd_init();
+    for (run = 0; run < 2; run++) {
+        started = slop_now_ms();
+        if (supervise_start(&table, svc, 0) != 0)
+            return 1;
+        while (svc->pid > 0 || svc->ended) {
+            if (!svc->blocked)
+                supervise_read(svc);
+            supervise_reap(&table, 0);
+            logfwd_flush();
+            supervise_read_blocked(&table);
+            sleep_ms(1);
+            if (slop_now_ms() - started > 20000)
+                return 1;
+        }
+        (void)printf("run %lu ms\n", (unsigned long)(slop_now_ms() - started));
+        (void)fflush(stdout);
+    }
+    return wait_empty();
+}
+
+static int write_mode(const char *lines)
+{
+    unsigned int count;
+
+    if (slop_parse_uint(lines, &count) != 0)
+        return 1;
+    for (unsigned int i = 1; i <= count; i++)
+        (void)printf("%u\n", i);
+    (void)printf("last-line\n");
+    return fflush(stdout) != 0;
+}
+
 int main(int argc, char **argv)
 {
     static const char payload[] = "0123456789abcdef";
     size_t dropped;
 
+    if (argc == 3 && strcmp(argv[1], "burst") == 0)
+        return burst_mode(argv[0], argv[2]);
+    if (argc == 3 && strcmp(argv[1], "write") == 0)
+        return write_mode(argv[2]);
     if (argc == 3 && strcmp(argv[1], "recover") == 0) {
         static const char block[1024] = "burst";
         logfwd_init();

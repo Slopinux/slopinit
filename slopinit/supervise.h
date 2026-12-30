@@ -44,10 +44,14 @@ void supervise_stop_all(struct service_table *table, const int *order, int count
 /* Reap every child and update known units; unknown children are orphans. */
 void supervise_reap(struct service_table *table, int shutting_down);
 
-/* Drain both output pipes of a unit. */
+/* Read both output pipes of a unit as far as the logger has room. When there is none, the unit is `blocked`:
+ * do not poll its pipes then. When the process has ended and all is read, close them. */
 void supervise_read(struct service *svc);
 
-/* Emit buffered partial lines and close the pipes after the child exits. */
+/* Go on with the units that are blocked, if there is room again. */
+void supervise_read_blocked(struct service_table *table);
+
+/* Read the rest at once, also if the logger has no room and something gets lost, and close the pipes. */
 void supervise_close_output(struct service *svc);
 
 /* The pause before a restart after ATTEMPTS runs in a row that ended too soon. */

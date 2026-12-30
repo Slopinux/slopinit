@@ -7,6 +7,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -109,6 +110,82 @@ def test_identity(binary):
           repr((fields, payload)))
 
 
+def burst(lines, meet, name):
+    """Two bursts of a service, and what `meet` gets from slopinit's code as the logger. Returns the lines of
+    the service, whether a note about dropped bytes came, and the milliseconds of each run."""
+    directory = WORK / name
+    directory.mkdir()
+    env = {**os.environ, "SLOPLOG_SOCKET_DIR": str(directory)}
+    with socket.socket(socket.AF_UNIX) as server:
+        process = subprocess.Popen([BIN, "burst", str(lines)], stdout=subprocess.PIPE, env=env)
+        try:
+            records = parse_records(meet(server, str(directory / "log.sock")))
+            output, _ = process.communicate(timeout=30)
+        finally:
+            process.kill()
+            process.wait()
+    check(f"{name}: the service comes to its end", process.returncode == 0)
+    text = b"".join(payload for header, payload in records if header[3] == "burst").decode().splitlines()
+    note = any(header[3] == "slopinit" and b"bytes dropped" in payload and b"burst=" in payload
+               for header, payload in records)
+    return text, note, [int(line.split()[1]) for line in output.splitlines() if line.startswith(b"run ")]
+
+
+def listen(server, path):
+    server.bind(path)
+    server.listen(1)
+    server.settimeout(10)
+
+
+def test_bursts():
+    def slow(server, path):
+        listen(server, path)
+        data = b""
+        with server.accept()[0] as conn:
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            while chunk := conn.recv(8192):
+                data += chunk
+                time.sleep(0.002)
+        return data
+
+    def crawls(server, path):
+        listen(server, path)
+        data = b""
+        with server.accept()[0] as conn:
+            while chunk := conn.recv(2048 if len(data) < 800000 else 65536):
+                data += chunk
+                if len(data) < 800000:
+                    time.sleep(0.015)
+        return data
+
+    def hangs(server, path):
+        listen(server, path)
+        with server.accept()[0] as conn:
+            time.sleep(6)
+            return b"".join(iter(lambda: conn.recv(65536), b""))
+
+    def comes_late(server, path):
+        time.sleep(6)
+        listen(server, path)
+        with server.accept()[0] as conn:
+            return b"".join(iter(lambda: conn.recv(65536), b""))
+
+    whole = [str(number) for number in range(1, 5001)] + ["last-line"]
+    text, note, _ = burst(5000, slow, "slow")
+    check("a slow logger gets every line of a burst", text == whole * 2 and not note,
+          f"{len(text)} lines, note {note}")
+    # More than the 200 KB that the socket itself can hold.
+    many = 20000
+    for name, logger in (("crawls", crawls), ("hangs", hangs), ("comes-late", comes_late)):
+        text, note, runs = burst(many, logger, name)
+        check(f"{name}: the service waits about two seconds for the logger, and only once",
+              len(runs) == 2 and 1500 < runs[0] < 4500 and runs[1] < 1500, str(runs))
+        check(f"{name}: the beginning and the end are kept, with a note",
+              text[:50] == whole[:50] and text[-50:] == [str(n) for n in range(many - 48, many + 1)] +
+              ["last-line"] and len(text) < 2 * many and note,
+              f"{len(text)} lines, {text[:3]} to {text[-3:]}, note {note}")
+
+
 def main():
     global failures
     os.chdir(ROOT)
@@ -201,6 +278,7 @@ def main():
     check("offline burst bounds reconnects and explicit flush retries",
           offline.returncode == 0, offline.stdout.decode(errors="replace"))
     test_identity(BIN)
+    test_bursts()
 
     REPORTS.mkdir(parents=True, exist_ok=True)
     LOG.parent.mkdir(parents=True, exist_ok=True)

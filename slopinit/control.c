@@ -236,6 +236,11 @@ static void carry_runtime(struct service *dst, const struct service *src)
     dst->restart_attempts = src->restart_attempts;
     dst->out_fd = src->out_fd;
     dst->err_fd = src->err_fd;
+    dst->out_pid = src->out_pid;
+    dst->blocked = src->blocked;
+    dst->blocked_since_ms = src->blocked_since_ms;
+    dst->ended = src->ended;
+    dst->ended_left = src->ended_left;
     memcpy(dst->out_line, src->out_line, sizeof dst->out_line);
     dst->out_len = src->out_len;
     memcpy(dst->err_line, src->err_line, sizeof dst->err_line);
@@ -272,6 +277,14 @@ static int reload_apply(struct control_context *context,
             slop_log("slopinit: reload: cannot stop %s\n", svc->name);
             return -1;
         }
+    }
+
+    /* Only an unchanged unit keeps its pipes. */
+    for (i = 0; i < table->count; i++) {
+        struct reload_entry *entry = reload_plan_find(plan, table->services[i].name);
+
+        if (entry != NULL && entry->action != RELOAD_UNCHANGED)
+            supervise_close_output(&table->services[i]);
     }
 
     memset(&final_table, 0, sizeof final_table);

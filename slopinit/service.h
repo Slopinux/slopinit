@@ -111,6 +111,10 @@ struct service {
     size_t notify_used;
     char notify_message[4096];
     slop_u64 start_time_ms;
+    /* service_log: the lines of this unit in the present period, and how many of them were left out. */
+    slop_u64 log_period_ms;
+    unsigned int log_lines;
+    unsigned int log_left_out;
     slop_u64 restart_at_ms;
     unsigned int restart_attempts;
     int out_fd;
@@ -142,6 +146,16 @@ void service_note_failure(struct service *svc, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
 void service_log_failure(struct service *svc, const char *format, ...)
     __attribute__((format(printf, 2, 3)));
+
+/* Log a line that ordinary users can cause, such as the end and the restart of a login, or a program of a
+ * unit that is not its main process and says that it is ready. Each unit has SERVICE_LOG_LINES of them in
+ * SERVICE_LOG_PERIOD_MS, so that nobody can push other messages out of the journal.
+ * service_log_left_out, called in every round of the main loop, says how many were left out. */
+#define SERVICE_LOG_LINES 20U
+#define SERVICE_LOG_PERIOD_MS 60000U
+void service_log(struct service *svc, const char *format, ...)
+    __attribute__((format(printf, 2, 3)));
+void service_log_left_out(struct service *svc);
 
 /* Why the unit does not run or cannot be started, or an empty string. */
 const char *service_reason(const struct service *svc);

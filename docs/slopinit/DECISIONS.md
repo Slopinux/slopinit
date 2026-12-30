@@ -446,3 +446,13 @@ without dispatching more control requests or starting new services.
   pause grows from 250 ms.
 - **Why 2 s:** `login` waits 2 s after a wrong password. So nobody waits longer for the login prompt because of
   mistyped passwords, while a program that cannot run ends within milliseconds.
+
+## slopinit-007 — Lines that ordinary users can cause
+
+- **Date:** 2026-12-30 · **Status:** implemented.
+- **Problem:** slopinit wrote a line for every orphan that it reaped. Any user could make thousands of them, which
+  pushed older records out of the part of the journal that is only for the system (D-223).
+- **Choice:** there is no line about an orphan any more. Lines about the end and the automatic restart of a unit,
+  about its start, and about refused readiness messages are limited to 20 in a minute for each unit. One line then says how
+  many were left out. The limit is for each unit, so a busy one does not hide another.
+- **Not limited:** errors in the files, failed starts, timeouts and what `slopctl` asks for: only root causes them.

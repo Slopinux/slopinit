@@ -252,7 +252,16 @@ def no_rescue_login():
         check(NO_LOGIN.encode() not in vm.log, "a rescue login although none is configured")
 
 
-CASES = [power_button, power_key, power_button_in_waits, endless_oneshot, rescue_login, rescue_login_program,
+def orphans():
+    """What users do fills neither the journal nor the screen: no line for each orphan."""
+    with Machine({"test": "i=0\nwhile [ $i -lt 40 ]; do (true &); i=$((i + 1)); done\nsleep 1\n"
+                          "ps -e | grep -F -c true || true\necho script-ends\nsleep 600\n"}) as vm:
+        vm.until("script-ends")
+        check(b"[test] 0\r\n" in vm.log, "the orphans are still there")
+        check(b"orphan" not in vm.log, "a line for an orphan")
+
+
+CASES = [orphans, power_button, power_key, power_button_in_waits, endless_oneshot, rescue_login, rescue_login_program,
          no_rescue_login]
 
 

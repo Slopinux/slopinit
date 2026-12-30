@@ -323,19 +323,19 @@ static int notify_peer_allowed(struct service *svc, int fd)
     unsigned int session;
 
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &length) != 0) {
-        slop_log("slopinit: %s: cannot read the readiness peer: errno %d\n",
-                 svc->name, errno);
+        service_log(svc, "%s: cannot read the readiness peer: errno %d",
+                    svc->name, errno);
         return 0;
     }
     if (length != sizeof cred || cred.uid != svc->uid || cred.gid != svc->gid) {
-        slop_log("slopinit: %s: rejected readiness from uid %u gid %u\n",
-                 svc->name, cred.uid, cred.gid);
+        service_log(svc, "%s: rejected readiness from uid %u gid %u",
+                    svc->name, cred.uid, cred.gid);
         return 0;
     }
     if (peer_session(cred.pid, &session) != 0 ||
         session != (unsigned int)svc->pid) {
-        slop_log("slopinit: %s: rejected readiness from pid %d outside the unit\n",
-                 svc->name, (int)cred.pid);
+        service_log(svc, "%s: rejected readiness from pid %d outside the unit",
+                    svc->name, (int)cred.pid);
         return 0;
     }
     return 1;
@@ -380,8 +380,8 @@ int supervise_notify_event(struct service *svc)
 
         if (fd < 0) {
             if (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
-                slop_log("slopinit: %s: accept on the readiness socket failed: "
-                         "errno %d\n", svc->name, errno);
+                service_log(svc, "%s: accept on the readiness socket failed: "
+                            "errno %d", svc->name, errno);
             return 0;
         }
         if (!notify_peer_allowed(svc, fd)) {
@@ -641,8 +641,8 @@ static void finish_service(struct service_table *table, struct service *svc,
         svc->state = SERVICE_RESTARTING;
         svc->restart_at_ms = now + delay;
         svc->restart_attempts++;
-        slop_log("slopinit: %s exited (%s), restarting in %u ms\n",
-                 svc->name, text, delay);
+        service_log(svc, "%s exited (%s), restarting in %u ms",
+                    svc->name, text, delay);
         return;
     }
     svc->state = clean ? SERVICE_EXITED : SERVICE_FAILED;
@@ -668,15 +668,11 @@ void supervise_reap(struct service_table *table, int shutting_down)
                     break;
                 }
             }
-            if (index >= 0) {
+            /* The others are orphans. Every user can make as many of them as they like, so there is no
+             * line about them. */
+            if (index >= 0)
                 finish_service(table, &table->services[index], status,
                                shutting_down);
-            } else {
-                char text[SLOP_EXIT_TEXT_MAX];
-
-                slop_log("slopinit: reaped orphan pid %d (%s)\n", (int)pid,
-                         slop_exit_text(text, status));
-            }
             continue;
         }
         if (pid == 0)
@@ -979,7 +975,7 @@ int supervise_start(struct service_table *table, struct service *svc,
     svc->start_time_ms = slop_now_ms();
     svc->state = svc->type == SERVICE_SIMPLE ? SERVICE_RUNNING
                                              : SERVICE_STARTING;
-    slop_log("slopinit: started %s (pid %d)\n", svc->name, (int)pid);
+    service_log(svc, "started %s (pid %d)", svc->name, (int)pid);
 
     if (svc->type == SERVICE_ONESHOT && wait_ready) {
         if (wait_oneshot_child(table, svc) != 0)
@@ -1096,6 +1092,7 @@ void supervise_timers(struct service_table *table, int shutting_down)
         int j;
         int missing = 0;
 
+        service_log_left_out(svc);
         if (svc->type == SERVICE_NOTIFY && svc->state == SERVICE_STARTING &&
             svc->pid > 0 && svc->ready_timeout_ms != 0 &&
             now >= svc->start_time_ms + svc->ready_timeout_ms) {

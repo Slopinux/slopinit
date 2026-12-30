@@ -97,6 +97,37 @@ void service_log_failure(struct service *svc, const char *format, ...)
     slop_log("slopinit: %s: %s\n", svc->name, svc->failure);
 }
 
+void service_log(struct service *svc, const char *format, ...)
+{
+    char text[SLOP_REASON_MAX];
+    slop_u64 now = slop_now_ms();
+    va_list ap;
+
+    service_log_left_out(svc);
+    if (svc->log_lines == 0)
+        svc->log_period_ms = now;
+    if (svc->log_lines >= SERVICE_LOG_LINES) {
+        svc->log_left_out++;
+        return;
+    }
+    svc->log_lines++;
+    va_start(ap, format);
+    (void)vsnprintf(text, sizeof text, format, ap);
+    va_end(ap);
+    slop_log("slopinit: %s\n", text);
+}
+
+void service_log_left_out(struct service *svc)
+{
+    if (svc->log_lines == 0 || slop_now_ms() < svc->log_period_ms + SERVICE_LOG_PERIOD_MS)
+        return;
+    if (svc->log_left_out != 0)
+        slop_log("slopinit: %s: %u more messages about it were left out\n", svc->name,
+                 svc->log_left_out);
+    svc->log_lines = 0;
+    svc->log_left_out = 0;
+}
+
 const char *service_reason(const struct service *svc)
 {
     return svc->failure[0] != '\0' ? svc->failure : svc->problem;

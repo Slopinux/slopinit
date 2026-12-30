@@ -1412,6 +1412,24 @@ static void test_reload_wrong_file(void)
     check(unlink(ENABLED "/bad.conf") == 0, "the link of the test unit is removed");
 }
 
+/* Users can cause some lines, so each unit has a limit for them. */
+static void test_log_limit(void)
+{
+    static struct service svc;
+    unsigned int i;
+
+    (void)snprintf(svc.name, sizeof svc.name, "login");
+    for (i = 0; i < SERVICE_LOG_LINES + 5; i++)
+        service_log(&svc, "login exited, %u", i);
+    check(svc.log_lines == SERVICE_LOG_LINES && svc.log_left_out == 5,
+          "more lines about a unit than the limit are counted and not logged");
+    service_log_left_out(&svc);
+    check(svc.log_left_out == 5, "the number is not told before the end of the period");
+    svc.log_period_ms -= SERVICE_LOG_PERIOD_MS;
+    service_log(&svc, "login exited again");
+    check(svc.log_lines == 1 && svc.log_left_out == 0, "then it is told, and the next line is logged");
+}
+
 static void test_restart_pause(void)
 {
     static const unsigned int one[] = { 1000, 2000, 4000, 8000, 16000, 30000, 30000 };
@@ -1631,6 +1649,7 @@ int main(void)
     test_group_snapshot_reload();
     test_reload_planning();
     test_reload_wrong_file();
+    test_log_limit();
     test_restart_pause();
     test_requires_depth();
     test_requires_depth_dependents();

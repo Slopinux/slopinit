@@ -6,16 +6,18 @@ STATUS.md for a result from before 2026-12-22 mean [STATUS-ARCHIVE.md](https://g
 `slopinit-test-run`, `logfwd-test-run` and `slopinit-control-test` test only the sources in `slopinit/`.
 None of them runs `slopinit` itself, which is PID 1; `make run-tests` does. No suite here builds the program
 of the recipe: `make release` packages GCC's program and only fetches the recipe (D-274). **So before a
-release, build the recipe with the `slopcc` that it asks for and boot the result as PID 1**, with
-`SLOPCC` as the `payload` of that package:
+release, build the recipe with the packages that it asks for and boot the result as PID 1**, with
+`SLOPCC` and `SLOPLIBC` as the `payload` of these packages:
 
 ```sh
 make release
 work=$PWD/build/recipe-boot
-mkdir -p "$work/deps" "$work/build/src/slopinit-0.1.1"
+source=$work/build/src/slopinit-$(sed -n 's/^RELEASE_VERSION *:= *//p' settings.mk)
+mkdir -p "$work/deps" "$source"
 ln -s "$SLOPCC" "$work/deps/slopcc"
+ln -s "$SLOPLIBC" "$work/deps/sloplibc"
 cp --parents LICENSE slopinit/*.[ch] slopinit/include/slopinit.h sloplogd/include/sloplogd.h \
-    "$work/build/src/slopinit-0.1.1"
+    "$source"
 sed "s,/deps/,$work/deps/,g; s,/build/src/,$work/build/src/," build/release/recipe/build.sh |
     DESTDIR=$work sh
 cp "$work/bin/slopinit" build/bin/slopinit

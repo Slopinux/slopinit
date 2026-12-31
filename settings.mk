@@ -2,7 +2,7 @@
 
 # The version of the next release, only here: slopinit does not print one. 0.1.0 is the package that
 # Slopinux/slopinux makes.
-RELEASE_VERSION  := 0.1.1
+RELEASE_VERSION  := 0.1.2
 RELEASE_PROGRAMS := slopinit
 RELEASE_SOURCES  := LICENSE $(wildcard slopinit/*.[ch]) slopinit/include/slopinit.h \
                     sloplogd/include/sloplogd.h

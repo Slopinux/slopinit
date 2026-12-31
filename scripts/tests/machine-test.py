@@ -304,6 +304,14 @@ def rescue_login():
         check(b"login-of" not in vm.log[at:], "the rescue login comes back beside the real one")
 
 
+def rescue_login_consoles():
+    """Every console with such a login says why. PID 1's own messages are only on the last one, here the screen."""
+    with Machine({f"{SERVICES}/available/getty.conf": getty("echo getty-runs; sleep 600", "restrat = no\n"),
+                  "bin/login": LOGIN}, append="console=tty1") as vm:
+        at = vm.until(NO_LOGIN + "; log in as root here")
+        vm.until("login-of root", at)
+
+
 def rescue_login_program():
     """So it is if the program of the login ends again and again, but not before some tries."""
     with Machine({f"{SERVICES}/available/getty.conf": getty("echo getty-fails; exit 1"),
@@ -362,7 +370,7 @@ def console_lines():
 
 
 CASES = [console_lines, orphans, power_button, power_key, power_button_in_waits, endless_oneshot, kept_identity, rescue_login,
-         rescue_login_program, no_rescue_login]
+         rescue_login_consoles, rescue_login_program, no_rescue_login]
 
 
 if __name__ == "__main__":
